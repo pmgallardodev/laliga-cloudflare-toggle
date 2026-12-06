@@ -134,6 +134,36 @@ check "find_blocks: solo bloqueos activos y vecinos" "$expected" "$actual"
 actual="$(echo "$fixture" | jq -r "$HAYAHORA_ACTIVE_JQ" | find_blocks "172.67.1.1")"
 check "find_blocks: sin match" "" "$actual"
 
+check "find_blocks: IPv6 bloqueada en mayusculas" \
+    "DIGI	2606:4700:3030::6815:AB1	exact	2606:4700:3030::6815:ab1" \
+    "$(printf '2606:4700:3030::6815:AB1\tDIGI\n' | find_blocks "2606:4700:3030::6815:ab1")"
+
+# Coste por entrada del feed: en un partido hay ~2.000 bloqueos activos y cada
+# dominio tiene ~12 candidatas. Con un subproceso por entrada y candidata la
+# comprobacion de un dominio tardaba ~2 min de CPU y el bucle no paraba nunca.
+# Funcion aparte: bash 3 no admite un case dentro de $(...)
+gen_big_feed() {
+    local i
+    for (( i = 0; i < 2000; i++ )); do
+        case $(( i % 4 )) in
+            0) printf '188.114.%d.%d\tDIGI\n' $(( 96 + i % 2 )) $(( i % 250 )) ;;
+            1) printf '104.21.%d.%d\tMovistar\n' $(( i % 200 )) $(( i % 250 )) ;;
+            2) printf '2A06:98C1:3120::%x\tOrange\n' "$i" ;;
+            3) printf '2606:4700:%x::%x\tVodafone\n' $(( i % 64 )) "$i" ;;
+        esac
+    done
+}
+big_feed="$(gen_big_feed)"
+big_cands="$(printf '%s\n' 104.21.26.176 172.67.138.59 188.114.96.2 188.114.96.3 188.114.97.2 \
+    188.114.97.3 2606:4700:3036::ac43:8a3b 2606:4700:3037::6815:1ab0 2a06:98c1:3120::2 \
+    2a06:98c1:3120::3 2a06:98c1:3121::2 2a06:98c1:3121::3)"
+start=$SECONDS
+big_matches="$(printf '%s\n' "$big_feed" | find_blocks "$big_cands" | wc -l | xargs)"
+elapsed=$(( SECONDS - start ))
+check "find_blocks: 2.000 entradas x 12 candidatas, coincidencias" "1000" "$big_matches"
+check "find_blocks: 2.000 entradas x 12 candidatas en menos de 15 s" "yes" \
+    "$([[ "$elapsed" -lt 15 ]] && echo yes || echo "no (${elapsed} s)")"
+
 # --- html_escape para Telegram (parse_mode=HTML) ---
 check "html_escape: & < >" "&lt;b&gt;DIGI&lt;/b&gt; &amp; Co" "$(html_escape '<b>DIGI</b> & Co')"
 check "html_escape: no re-escapa &amp;" "&amp;amp;" "$(html_escape '&amp;')"

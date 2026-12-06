@@ -111,19 +111,85 @@ ipv6_prefix48() {
     printf '%x:%x:%x\n' "${_IP6[0]}" "${_IP6[1]}" "${_IP6[2]}"
 }
 
+# Clave de bloque vecino en _BLOCK_KEY: /24 para IPv4 (a.b.c), /48 para IPv6.
+# Sin subshells: find_blocks la llama por cada entrada del feed.
+_set_block_key() {
+    if [[ "$1" == *:* ]]; then
+        ipv6_parse "$1" || return 1
+        printf -v _BLOCK_KEY '%x:%x:%x' "${_IP6[0]}" "${_IP6[1]}" "${_IP6[2]}"
+    else
+        _BLOCK_KEY="${1%.*}"
+    fi
+}
+
 # Clave de bloque vecino: /24 para IPv4 (a.b.c), /48 para IPv6
 ip_block_key() {
-    local ip="$1"
-    if [[ "$ip" == *:* ]]; then
-        ipv6_prefix48 "$ip"
-    else
-        printf '%s\n' "${ip%.*}"
-    fi
+    _set_block_key "$1" || return 1
+    printf '%s\n' "$_BLOCK_KEY"
 }
 
 # Nombre de la regla de vecindad segun la familia
 ip_block_rule() {
     if [[ "$1" == *:* ]]; then echo "same48"; else echo "same24"; fi
+}
+
+# Hex en minusculas en _LOWER, sin tr (bash 3 no tiene ${var,,})
+_lower_hex() {
+    local s="$1"
+    s="${s//A/a}"; s="${s//B/b}"; s="${s//C/c}"
+    s="${s//D/d}"; s="${s//E/e}"; s="${s//F/f}"
+    _LOWER="$s"
+}
+
+# Preparar las candidatas una vez por dominio: forma en minusculas y clave de
+# bloque (vacia si la candidata no es de Cloudflare y no admite vecindad).
+_prepare_candidates() {
+    local cand
+    _CAND=()
+    _CAND_NORM=()
+    _CAND_KEY=()
+    for cand in "$@"; do
+        _CAND+=("$cand")
+        _lower_hex "$cand"
+        _CAND_NORM+=("$_LOWER")
+        if is_cloudflare_ip "$cand" && _set_block_key "$cand"; then
+            _CAND_KEY+=("$_BLOCK_KEY")
+        else
+            _CAND_KEY+=("")
+        fi
+    done
+}
+
+# Nucleo de match_blocked_ip sobre las candidatas ya preparadas. Deja la regla
+# en _MATCH_RULE y la candidata en _MATCH_CAND. Sin subshells.
+_match_prepared() {
+    local blocked="$1" i
+    [[ -n "$blocked" ]] || return 1
+
+    _lower_hex "$blocked"
+    for (( i = 0; i < ${#_CAND[@]}; i++ )); do
+        if [[ "${_CAND_NORM[i]}" == "$_LOWER" ]]; then
+            _MATCH_RULE="exact"
+            _MATCH_CAND="${_CAND[i]}"
+            return 0
+        fi
+    done
+
+    # Vecindad: solo si la IP bloqueada es de Cloudflare (IP compartida anycast)
+    is_cloudflare_ip "$blocked" || return 1
+    _set_block_key "$blocked" || return 1
+    for (( i = 0; i < ${#_CAND[@]}; i++ )); do
+        # No mezclar familias
+        if [[ "${_CAND[i]}" == *:* && "$blocked" != *:* ]] || [[ "${_CAND[i]}" != *:* && "$blocked" == *:* ]]; then
+            continue
+        fi
+        if [[ -n "${_CAND_KEY[i]}" && "${_CAND_KEY[i]}" == "$_BLOCK_KEY" ]]; then
+            if [[ "$blocked" == *:* ]]; then _MATCH_RULE="same48"; else _MATCH_RULE="same24"; fi
+            _MATCH_CAND="${_CAND[i]}"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Comparar una IP bloqueada contra el conjunto de IPs candidatas de un dominio.
@@ -136,37 +202,9 @@ ip_block_rule() {
 match_blocked_ip() {
     local blocked="$1"
     shift
-    [[ -n "$blocked" ]] || return 1
-
-    local blocked_norm cand cand_norm
-    blocked_norm="$(printf '%s' "$blocked" | tr 'A-F' 'a-f')"
-
-    for cand in "$@"; do
-        cand_norm="$(printf '%s' "$cand" | tr 'A-F' 'a-f')"
-        if [[ "$cand_norm" == "$blocked_norm" ]]; then
-            echo "exact $cand"
-            return 0
-        fi
-    done
-
-    # Vecindad: solo si la IP bloqueada es de Cloudflare (IP compartida anycast)
-    is_cloudflare_ip "$blocked" || return 1
-
-    local blocked_key cand_key
-    blocked_key="$(ip_block_key "$blocked")" || return 1
-    for cand in "$@"; do
-        # No mezclar familias
-        if [[ "$cand" == *:* && "$blocked" != *:* ]] || [[ "$cand" != *:* && "$blocked" == *:* ]]; then
-            continue
-        fi
-        is_cloudflare_ip "$cand" || continue
-        cand_key="$(ip_block_key "$cand")" || continue
-        if [[ "$cand_key" == "$blocked_key" ]]; then
-            echo "$(ip_block_rule "$blocked") $cand"
-            return 0
-        fi
-    done
-    return 1
+    _prepare_candidates "$@"
+    _match_prepared "$blocked" || return 1
+    echo "$_MATCH_RULE $_MATCH_CAND"
 }
 
 # Escapar texto para mensajes de Telegram con parse_mode=HTML.
@@ -340,13 +378,14 @@ find_blocks() {
     done <<< "$candidates_str"
     [[ ${#cands[@]} -gt 0 ]] || return 0
 
-    local ip isp result rule cand
+    # Candidatas preparadas una vez y sin subshells por entrada: en un partido
+    # el feed trae miles de bloqueos activos
+    _prepare_candidates "${cands[@]}"
+    local ip isp
     while IFS=$'\t' read -r ip isp; do
         [[ -n "$ip" ]] || continue
-        if result="$(match_blocked_ip "$ip" "${cands[@]}")"; then
-            rule="${result%% *}"
-            cand="${result#* }"
-            printf '%s\t%s\t%s\t%s\n' "$isp" "$ip" "$rule" "$cand"
+        if _match_prepared "$ip"; then
+            printf '%s\t%s\t%s\t%s\n' "$isp" "$ip" "$_MATCH_RULE" "$_MATCH_CAND"
         fi
     done
     return 0
