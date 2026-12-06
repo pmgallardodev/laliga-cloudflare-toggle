@@ -175,8 +175,9 @@ _match_prepared() {
         fi
     done
 
-    # Vecindad: solo si la IP bloqueada es de Cloudflare (IP compartida anycast)
-    is_cloudflare_ip "$blocked" || return 1
+    # Vecindad: solo si la IP bloqueada es de Cloudflare (IP compartida anycast).
+    # Primero la clave de bloque (barata) y el rango solo si coincide: casi
+    # ninguna entrada del feed comparte bloque con nuestras candidatas.
     _set_block_key "$blocked" || return 1
     for (( i = 0; i < ${#_CAND[@]}; i++ )); do
         # No mezclar familias
@@ -184,6 +185,7 @@ _match_prepared() {
             continue
         fi
         if [[ -n "${_CAND_KEY[i]}" && "${_CAND_KEY[i]}" == "$_BLOCK_KEY" ]]; then
+            is_cloudflare_ip "$blocked" || return 1
             if [[ "$blocked" == *:* ]]; then _MATCH_RULE="same48"; else _MATCH_RULE="same24"; fi
             _MATCH_CAND="${_CAND[i]}"
             return 0

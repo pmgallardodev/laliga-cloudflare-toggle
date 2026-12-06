@@ -164,6 +164,18 @@ check "find_blocks: 2.000 entradas x 12 candidatas, coincidencias" "1000" "$big_
 check "find_blocks: 2.000 entradas x 12 candidatas en menos de 15 s" "yes" \
     "$([[ "$elapsed" -lt 15 ]] && echo yes || echo "no (${elapsed} s)")"
 
+# El rango de Cloudflare solo se comprueba para entradas que ya comparten
+# bloque con una candidata: en el VPS cada comprobacion sobre ~2.000 entradas
+# costaba ~10 s por dominio y una ejecucion pasaba de CHECK_INTERVAL.
+cf_calls=0
+eval "orig_$(declare -f is_cloudflare_ip)"
+is_cloudflare_ip() { cf_calls=$((cf_calls + 1)); orig_is_cloudflare_ip "$@"; }
+find_blocks "$big_cands" < <(printf '%s\n' "$big_feed") > /dev/null
+eval "$(declare -f orig_is_cloudflare_ip | sed '1s/^orig_//')"
+# 12 al preparar las candidatas + como mucho una por coincidencia de vecindad
+check "find_blocks: rango de Cloudflare solo en coincidencias de bloque" "yes" \
+    "$([[ "$cf_calls" -le $(( 12 + big_matches )) ]] && echo yes || echo "no (${cf_calls} llamadas)")"
+
 # --- html_escape para Telegram (parse_mode=HTML) ---
 check "html_escape: & < >" "&lt;b&gt;DIGI&lt;/b&gt; &amp; Co" "$(html_escape '<b>DIGI</b> & Co')"
 check "html_escape: no re-escapa &amp;" "&amp;amp;" "$(html_escape '&amp;')"

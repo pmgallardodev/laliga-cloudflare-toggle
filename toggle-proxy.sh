@@ -740,8 +740,9 @@ MIN_CLEAR_SECONDS=$((MIN_CLEAR_MINUTES * 60))
 
 hayahora_ok=true
 # -f: un HTTP >= 400 hace fallar a curl. Despues se valida la forma: un 2xx
-# vacio o con {"error":..} tambien cuenta como feed no disponible
-hayahora_data="$(curl -sf --max-time 15 "$HAYAHORA_API" 2>/dev/null)" || hayahora_ok=false
+# vacio o con {"error":..} tambien cuenta como feed no disponible.
+# --compressed: el feed pesa ~5,8 MB y en gzip ~0,6 MB
+hayahora_data="$(curl -sf --compressed --max-time 15 "$HAYAHORA_API" 2>/dev/null)" || hayahora_ok=false
 
 if [[ "$hayahora_ok" == "true" ]] && ! printf '%s' "$hayahora_data" | feed_is_valid; then
     log "WARN" "Respuesta de hayahora.futbol vacia o con formato inesperado: ${hayahora_data:0:200}"
