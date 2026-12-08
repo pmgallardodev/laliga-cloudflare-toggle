@@ -32,13 +32,20 @@ impl Env {
     }
 
     /// Process environment plus `.env` from `dir` (if present). Err with a
-    /// description when the file uses syntax this parser does not support.
+    /// description when the file cannot be read, is not UTF-8 or uses
+    /// syntax this parser does not support: a value such as DRY_RUN must
+    /// never be lost silently.
     pub fn with_dotenv(dir: &Path) -> Result<Self, String> {
         let mut env = Env::process();
         let file = dir.join(".env");
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            env.apply_dotenv(&text)?;
-        }
+        let bytes = match std::fs::read(&file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(env),
+            Err(e) => return Err(format!("no se pudo leer: {e}")),
+        };
+        let text = String::from_utf8(bytes)
+            .map_err(|e| format!("no es UTF-8 valido (byte {})", e.utf8_error().valid_up_to()))?;
+        env.apply_dotenv(&text)?;
         Ok(env)
     }
 
@@ -391,6 +398,23 @@ mod tests {
         assert_eq!(dry(&[], "DRY_RUN=${X:+true}\n"), "");
         assert_eq!(dry(&[], "DRY_RUN=${X:-\"tr\"ue}\n"), "true");
         assert_eq!(dry(&[("D", "tr")], "DRY_RUN=${X:-${D}ue}\n"), "true");
+    }
+
+    #[test]
+    fn unreadable_dotenv_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("toggle-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No .env at all: fine
+        assert!(Env::with_dotenv(&dir).is_ok());
+        // A non-UTF-8 byte (even in a comment) must not make DRY_RUN vanish
+        std::fs::write(dir.join(".env"), b"# caf\xe9\nDRY_RUN=true\n").unwrap();
+        assert!(Env::with_dotenv(&dir).is_err());
+        // .env that cannot be read (a directory)
+        std::fs::remove_file(dir.join(".env")).unwrap();
+        std::fs::create_dir(dir.join(".env")).unwrap();
+        assert!(Env::with_dotenv(&dir).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
