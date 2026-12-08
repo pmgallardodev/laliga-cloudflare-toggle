@@ -38,6 +38,7 @@ const LOCK_STALE_MINUTES: u64 = 30;
 /// Upper bound for one DNS batch: a 2 s UDP round, the next system
 /// nameservers if the first one is silent, and 2 s of TCP retries.
 const DNS_DEADLINE: Duration = Duration::from_secs(6);
+const DEFAULT_DNS_QUERY_ROUNDS: usize = 3;
 const DNS_RESOLVERS: [Ipv4Addr; 3] = [
     Ipv4Addr::new(1, 1, 1, 1),
     Ipv4Addr::new(8, 8, 8, 8),
@@ -275,6 +276,8 @@ struct Run {
     min_clear_raw: String,
     now_file: Option<PathBuf>,
     dns_override: Option<SocketAddr>,
+    dns_rounds_raw: String,
+    dns_rounds: usize,
 
     tg_retry_after: i64,
     tg_blocked_until: i64,
@@ -328,6 +331,8 @@ impl Run {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
             dns_override: env.get("TOGGLE_TEST_DNS_SERVER").parse().ok(),
+            dns_rounds_raw: env.get("DNS_QUERY_ROUNDS").to_string(),
+            dns_rounds: DEFAULT_DNS_QUERY_ROUNDS,
             tg_retry_after: 0,
             tg_blocked_until: 0,
             cf_http: "000".into(),
@@ -1009,6 +1014,7 @@ impl Run {
             }
         }
         self.checkpoint()?;
+        let queries = repeated(queries, self.dns_rounds);
         Ok(cloudflare_only(self.resolve(&queries)))
     }
 
@@ -1481,6 +1487,14 @@ impl Run {
             }
         };
         let min_clear_secs = min_clear * 60;
+        let (rounds, rounds_ok) = dns_query_rounds(&self.dns_rounds_raw);
+        if !rounds_ok {
+            self.log.warn(&format!(
+                "DNS_QUERY_ROUNDS='{}' no es un numero de consultas (1-5). Usando {DEFAULT_DNS_QUERY_ROUNDS}.",
+                sanitize(&self.dns_rounds_raw, MAX_FIELD)
+            ));
+        }
+        self.dns_rounds = rounds;
 
         // Our candidate IPs are resolved while the feed downloads: one batch
         // for every domain that will need it (no state, or pending intents
@@ -1578,7 +1592,9 @@ impl Run {
                     Some(c) => c,
                     None => {
                         self.checkpoint()?;
-                        cloudflare_only(self.resolve(&apex_queries(&domain)))
+                        cloudflare_only(
+                            self.resolve(&repeated(apex_queries(&domain), self.dns_rounds)),
+                        )
                     }
                 };
                 if c.is_empty() {
@@ -1909,6 +1925,7 @@ impl Run {
         }
         let names = names.to_vec();
         let dns_override = self.dns_override;
+        let rounds = self.dns_rounds;
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let handle = std::thread::Builder::new()
@@ -1920,7 +1937,7 @@ impl Run {
                 for (d, w) in names.iter().zip(&wanted) {
                     let start = queries.len();
                     if *w {
-                        queries.extend(apex_queries(d));
+                        queries.extend(repeated(apex_queries(d), rounds));
                     }
                     spans.push((*w, start, queries.len()));
                 }
@@ -1982,15 +1999,17 @@ pub fn debug_resolve(args: &[String]) -> i32 {
         .collect();
     let env = Env::process();
     let resolver = Resolver::new(env.get("TOGGLE_TEST_DNS_SERVER").parse().ok());
+    let rounds = dns_query_rounds(env.get("DNS_QUERY_ROUNDS")).0;
+    let per = 18 * rounds;
     let mut queries = Vec::new();
     for d in &domains {
-        queries.extend(apex_queries(d));
+        queries.extend(repeated(apex_queries(d), rounds));
     }
     let answers = resolver.resolve(&queries, Instant::now() + DNS_DEADLINE, &|| false);
     for (n, d) in domains.iter().enumerate() {
-        let part = &answers[n * 18..(n + 1) * 18];
+        let part = &answers[n * per..(n + 1) * per];
         if verbose {
-            for (q, a) in queries[n * 18..(n + 1) * 18].iter().zip(part) {
+            for (q, a) in queries[n * per..(n + 1) * per].iter().zip(part) {
                 let server = match q.server {
                     Server::System => "system".to_string(),
                     Server::Ip(ip) => ip.to_string(),
@@ -2007,6 +2026,29 @@ pub fn debug_resolve(args: &[String]) -> i32 {
         println!("{d} {} {}", c.len(), c.join(" "));
     }
     0
+}
+
+/// `DNS_QUERY_ROUNDS`: how many times each (resolver, type, ECS) query is
+/// sent, on independent sockets, before uniting the answers. Public
+/// resolvers rotate Cloudflare's answers, so more rounds catch more of the
+/// IPs users may get. 1-5, default 3 (1 = one query each, like the Bash
+/// version). Returns (value, valid).
+fn dns_query_rounds(raw: &str) -> (usize, bool) {
+    if raw.is_empty() {
+        return (DEFAULT_DNS_QUERY_ROUNDS, true);
+    }
+    match parse_uint(raw, 1, 5) {
+        Some(n) => (n as usize, true),
+        None => (DEFAULT_DNS_QUERY_ROUNDS, false),
+    }
+}
+
+/// Each query `rounds` times in a row.
+fn repeated(queries: Vec<Query>, rounds: usize) -> Vec<Query> {
+    queries
+        .into_iter()
+        .flat_map(|q| std::iter::repeat_n(q, rounds.max(1)))
+        .collect()
 }
 
 /// The 18 apex lookups of a domain: system, 1.1.1.1, 8.8.8.8, 9.9.9.9 and
@@ -2211,6 +2253,47 @@ mod tests {
                 .unwrap();
         assert!(entry_is_mine(&legacy, "Z", "example.test"));
         assert!(!entry_is_mine(&legacy, "Z", "other.test"));
+    }
+
+    #[test]
+    fn dns_query_rounds_setting() {
+        assert_eq!(dns_query_rounds(""), (3, true), "default 3");
+        assert_eq!(
+            dns_query_rounds("1"),
+            (1, true),
+            "1 = one query each, like Bash"
+        );
+        assert_eq!(dns_query_rounds("05"), (5, true), "base 10");
+        for bad in ["0", "6", "abc", "-1", "2.5", " 3"] {
+            assert_eq!(
+                dns_query_rounds(bad),
+                (3, false),
+                "{bad:?} falls back to 3 with WARN"
+            );
+        }
+    }
+
+    #[test]
+    fn each_query_is_repeated_and_answers_are_united() {
+        let q = repeated(apex_queries("example.test"), 3);
+        assert_eq!(q.len(), 54);
+        // Each (resolver, type, ECS) query appears 3 times in a row
+        for chunk in q.chunks(3) {
+            assert!(chunk.iter().all(|x| x.server == chunk[0].server
+                && x.qtype == chunk[0].qtype
+                && x.ecs == chunk[0].ecs));
+        }
+        assert_eq!(repeated(apex_queries("example.test"), 1).len(), 18);
+        // Rotating answers from the repeats are united, sorted and unique
+        let answers = vec![
+            vec!["188.114.96.5".to_string()],
+            vec!["188.114.96.12".to_string(), "188.114.96.5".to_string()],
+            vec!["104.21.48.226".to_string(), "203.0.113.9".to_string()],
+        ];
+        assert_eq!(
+            cloudflare_only(answers),
+            ["104.21.48.226", "188.114.96.12", "188.114.96.5"]
+        );
     }
 
     #[test]

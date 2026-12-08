@@ -161,7 +161,10 @@ LOG_FILE=logs/toggle-proxy.log        # ruta del log
 LOG_MAX_BYTES=5242880                 # rota el log al pasar de este tamano (0 = nunca)
 STATE_FILE=state/proxy_disabled.json  # ruta del state file
 HAYAHORA_API=https://hayahora.futbol/estado/data.json  # fuente de bloqueos (util para pruebas)
+DNS_QUERY_ROUNDS=3                    # veces que se repite cada consulta DNS, 1-5 (1 = como la version Bash)
 ```
+
+`DNS_QUERY_ROUNDS` repite cada consulta (resolver, tipo y subred ECS) en sockets independientes y une las respuestas. Los resolvers publicos rotan las IPs de Cloudflare entre respuestas, asi que con mas rondas se reunen mas de las IPs que pueden recibir los usuarios y es menos probable que un bloqueo pase desapercibido. Con 3 (por defecto) una comprobacion de 8 dominios sigue tardando menos de un segundo.
 
 ## Despliegue
 

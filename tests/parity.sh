@@ -26,7 +26,8 @@ export BASH_SRC
 # lock-dead: un lock.d reciente con un PID que aqui no existe se respeta (puede
 # ser de otro contenedor); lock-dead-old: se rompe igual, pero por la edad y no
 # por el PID, asi que cambia el motivo del log
-KNOWN_DIFFS=" lock-dead lock-dead-old "
+# dns-query-rounds: DNS_QUERY_ROUNDS solo existe en Rust (WARN con un valor invalido)
+KNOWN_DIFFS=" lock-dead lock-dead-old dns-query-rounds "
 
 status=0
 for impl in bash rust; do

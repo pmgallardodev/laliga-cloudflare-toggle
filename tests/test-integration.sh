@@ -106,7 +106,8 @@ impl_env() {
             "TOGGLE_TEST_TELEGRAM_API_BASE=${MOCK_URL}/tg" \
             "HAYAHORA_API=${MOCK_URL}/hayahora/estado/data.json" \
             "TOGGLE_TEST_DNS_SERVER=127.0.0.1:${MOCK_DNS}" \
-            "TOGGLE_TEST_NOW_FILE=${HDATA}/now"
+            "TOGGLE_TEST_NOW_FILE=${HDATA}/now" \
+            "DNS_QUERY_ROUNDS=1"
     fi
 }
 app_cmd() { # app_cmd <ruta de la app>
@@ -869,6 +870,24 @@ t_atomic_write_unique_tmp() {
     run_app
     ok "un .tmp fijo bloqueado no impide guardar el state" '[[ $(state_ids) == r1 ]]'
     ok "no quedan temporales" '[[ $(ls "${APP}/state" | grep -vc -e "^proxy_disabled" -e "^toggle-proxy" ) == 0 && -z "$(ls "${APP}/state" | grep -E "json\.[A-Za-z0-9]{6}$")" ]]'
+}
+
+# --- Consultas DNS repetidas (solo Rust: DNS_QUERY_ROUNDS) -------------------------
+
+t_dns_query_rounds() {
+    setup dns-query-rounds
+    run_app DNS_QUERY_ROUNDS=3
+    local a_queries
+    a_queries="$(awk '$1 == "A" && $2 == "example.test"' "${HDATA}/dig.log" | wc -l | xargs)"
+    if [[ "$IMPL" == rust ]]; then
+        # Por defecto el harness usa 1 (como Bash); 3 manda cada consulta 3 veces
+        ok "DNS_QUERY_ROUNDS=3: 9 consultas A del apex x 3" '[[ $a_queries == 27 ]]'
+        run_app DNS_QUERY_ROUNDS=9
+        ok "DNS_QUERY_ROUNDS fuera de rango: WARN y usa 3" 'out_has "WARN.*DNS_QUERY_ROUNDS=.9. no es un numero de consultas (1-5). Usando 3." && [[ $(awk '"'"'$1 == "A" && $2 == "example.test"'"'"' "${HDATA}/dig.log" | wc -l | xargs) == 27 ]]'
+    else
+        ok "Bash: una consulta por servidor y tipo" '[[ $a_queries == 9 ]]'
+        run_app DNS_QUERY_ROUNDS=9
+    fi
 }
 
 # --- T22: rotacion del log por tamano -------------------------------------------------
