@@ -43,6 +43,27 @@ impl Http {
         Http { agent }
     }
 
+    /// GET whose body is consumed as a stream by `f` (the feed: never held
+    /// in memory as a whole). `None` = no response at all.
+    pub fn get_streamed<T>(
+        &self,
+        url: &str,
+        timeout: Duration,
+        f: impl FnOnce(u16, &mut dyn std::io::Read) -> T,
+    ) -> Option<T> {
+        let mut resp = self
+            .agent
+            .get(url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+            .ok()?;
+        let status = resp.status().as_u16();
+        let mut reader = resp.body_mut().with_config().limit(BODY_LIMIT).reader();
+        Some(f(status, &mut reader))
+    }
+
     /// One request. `None` = no complete response (curl exit != 0).
     pub fn request(
         &self,

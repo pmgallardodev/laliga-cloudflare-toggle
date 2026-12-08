@@ -11,6 +11,7 @@
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::fmt;
+use std::io::{BufReader, Read};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Active {
@@ -28,11 +29,73 @@ pub struct Feed {
 }
 
 /// Parse and validate a feed body. None means invalid.
+#[cfg(test)]
 pub fn parse(body: &[u8]) -> Option<Feed> {
     let mut de = serde_json::Deserializer::from_slice(body);
     let feed = FeedSeed.deserialize(&mut de).ok()?;
     de.end().ok()?;
     Some(feed)
+}
+
+/// Outcome of reading the feed from the network.
+pub enum Fetched {
+    Valid(Feed),
+    /// Complete response that is not a valid feed; holds the start of the
+    /// body for the WARN line.
+    Invalid(String),
+    /// The body could not be read to the end (timeout, reset): like a curl
+    /// failure, no WARN about the format.
+    Broken,
+}
+
+/// Bytes of the body kept for the WARN line (it shows 200 characters).
+const PREFIX: usize = 4096;
+
+struct Tee<'a> {
+    inner: &'a mut dyn Read,
+    prefix: Vec<u8>,
+}
+
+impl Read for Tee<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let room = PREFIX.saturating_sub(self.prefix.len());
+        self.prefix.extend_from_slice(&buf[..n.min(room)]);
+        Ok(n)
+    }
+}
+
+/// Validate and parse a feed body as it streams in.
+pub fn parse_stream(body: &mut dyn Read) -> Fetched {
+    let mut tee = Tee {
+        inner: body,
+        prefix: Vec::new(),
+    };
+    let result = {
+        let mut de =
+            serde_json::Deserializer::from_reader(BufReader::with_capacity(64 * 1024, &mut tee));
+        FeedSeed
+            .deserialize(&mut de)
+            .and_then(|f| de.end().map(|()| f))
+    };
+    match result {
+        Ok(f) => Fetched::Valid(f),
+        Err(e) if e.is_io() => Fetched::Broken,
+        Err(_) => {
+            // Drain (bounded by the HTTP body limit) so a body read error is
+            // still told apart from a format error, then show its start.
+            let mut sink = [0u8; 8192];
+            loop {
+                match tee.read(&mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => return Fetched::Broken,
+                }
+            }
+            let text = String::from_utf8_lossy(&tee.prefix);
+            Fetched::Invalid(text.trim_end_matches('\n').chars().take(200).collect())
+        }
+    }
 }
 
 struct FeedSeed;

@@ -1400,26 +1400,21 @@ impl Run {
         let prefetch = self.prefetch_candidates(&zone_ids, &names);
 
         self.checkpoint()?;
-        let reply = self.http.request(
-            "GET",
+        let fetched = self.http.get_streamed(
             &self.hayahora_api,
-            &[],
-            None,
             Duration::from_secs(15),
+            |status, body| {
+                // curl -f: an HTTP status >= 400 is a failed download
+                (status < 400).then(|| feed::parse_stream(body))
+            },
         );
         let mut feed: Option<Feed> = None;
-        if let Some(r) = reply.filter(|r| r.status < 400) {
-            match feed::parse(&r.body) {
-                Some(f) => feed = Some(f),
-                None => {
-                    let text = String::from_utf8_lossy(&r.body);
-                    let text = text.trim_end_matches('\n');
-                    self.log.warn(&format!(
-                        "Respuesta de hayahora.futbol vacia o con formato inesperado: {}",
-                        text.chars().take(200).collect::<String>()
-                    ));
-                }
-            }
+        match fetched.flatten() {
+            Some(feed::Fetched::Valid(f)) => feed = Some(f),
+            Some(feed::Fetched::Invalid(start)) => self.log.warn(&format!(
+                "Respuesta de hayahora.futbol vacia o con formato inesperado: {start}"
+            )),
+            Some(feed::Fetched::Broken) | None => {}
         }
         let feed_ok = feed.is_some();
         if let Some(f) = &feed {
