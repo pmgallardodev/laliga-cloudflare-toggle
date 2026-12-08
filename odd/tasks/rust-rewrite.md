@@ -281,6 +281,16 @@ harness runs Rust with 1). run-all: 50/0 unit, 149/0 integration, 16/0 loop, par
 Mac, 8 domains, DRY_RUN `once`: rounds 1 0.18-0.23 s, rounds 3 0.45-0.57 s, rounds 5 0.67 s;
 any setting occasionally 2.1 s when one datagram is lost (2 s wait before the resend).
 
+### Review round 2 (Codex, b32540f..3535144)
+
+- `.env` read or UTF-8 errors were ignored (a non-UTF-8 comment made DRY_RUN vanish): now ERROR,
+  exit 1. Test `unreadable_dotenv_fails_closed` (RED -> GREEN); manual check: exit 1 with the
+  ERROR line.
+- Resends of explicit-resolver queries went to the system resolver: now they keep their target.
+  Tests `resends_keep_an_explicit_target` (RED: system server was queried -> GREEN; also covers the
+  DNS_QUERY_ROUNDS copies) and `system_queries_move_to_the_next_nameserver`.
+- run-all: 53/0 unit, 149/0 integration, 16/0 loop, parity 66/66.
+
 ## Next step
 
 Owner review of the branch; build the image on a host with Docker, run it once with
