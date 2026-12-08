@@ -1970,6 +1970,45 @@ impl Drop for Prefetch {
     }
 }
 
+/// `laliga-toggle resolve [-v] <domain>...`: the candidate IPs of each
+/// domain exactly as a check computes them (one batch for all domains), for
+/// comparing with dig. `-v` prints every query and its answers.
+pub fn debug_resolve(args: &[String]) -> i32 {
+    let verbose = args.iter().any(|a| a == "-v");
+    let domains: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "-v")
+        .map(|d| canon_name(d))
+        .collect();
+    let env = Env::process();
+    let resolver = Resolver::new(env.get("TOGGLE_TEST_DNS_SERVER").parse().ok());
+    let mut queries = Vec::new();
+    for d in &domains {
+        queries.extend(apex_queries(d));
+    }
+    let answers = resolver.resolve(&queries, Instant::now() + DNS_DEADLINE, &|| false);
+    for (n, d) in domains.iter().enumerate() {
+        let part = &answers[n * 18..(n + 1) * 18];
+        if verbose {
+            for (q, a) in queries[n * 18..(n + 1) * 18].iter().zip(part) {
+                let server = match q.server {
+                    Server::System => "system".to_string(),
+                    Server::Ip(ip) => ip.to_string(),
+                };
+                let ecs = q
+                    .ecs
+                    .map(|(net, len)| format!(" +subnet={net}/{len}"))
+                    .unwrap_or_default();
+                let t = if q.qtype == dns::TYPE_A { "A" } else { "AAAA" };
+                println!("{d} {t} @{server}{ecs}: {}", a.join(" "));
+            }
+        }
+        let c = cloudflare_only(part.to_vec());
+        println!("{d} {} {}", c.len(), c.join(" "));
+    }
+    0
+}
+
 /// The 18 apex lookups of a domain: system, 1.1.1.1, 8.8.8.8, 9.9.9.9 and
 /// Google with the ECS of each Spanish ISP, for A and AAAA.
 fn apex_queries(domain: &str) -> Vec<Query> {

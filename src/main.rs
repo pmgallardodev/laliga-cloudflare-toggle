@@ -33,6 +33,7 @@ fn main() {
         "run" => entrypoint::run_loop(&app_dir()),
         "once" => entrypoint::once(&app_dir()),
         "healthcheck" => entrypoint::healthcheck(),
+        "resolve" => run::debug_resolve(&std::env::args().skip(2).collect::<Vec<_>>()),
         "-V" | "--version" => {
             println!("laliga-toggle {}", env!("CARGO_PKG_VERSION"));
             0
