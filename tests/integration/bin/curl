@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # curl falso para los tests de integracion. Nunca sale a la red: atiende
 # hayahora, Telegram y la API de Cloudflare con ficheros de $HDATA.
-#   feed.json / feed_code / feed_rc       respuesta del feed
+#   feed.json / feed_code / feed_rc       respuesta del feed (feed_delay: espera)
 #   records.json                          registros DNS ([{id,name,...,zone?}])
 #   fail_ids                              ids cuyo PATCH falla con 400/1043
 #   patch_ambiguous                       el PATCH se aplica pero curl sale 28
@@ -31,6 +31,12 @@ finish() { # finish <code> <cuerpo>
 
 case "$url" in
     *hayahora*)
+        # feed_delay: segundos que tarda el feed (tests de senales); al
+        # terminar deja feed_done para comprobar que la peticion acabo
+        if [[ -f "$HDATA/feed_delay" ]]; then
+            sleep "$(cat "$HDATA/feed_delay")"
+            echo done >> "$HDATA/feed_done"
+        fi
         code="$(cat "$HDATA/feed_code" 2>/dev/null || echo 200)"
         rc="$(cat "$HDATA/feed_rc" 2>/dev/null || echo 0)"
         [[ "$rc" != 0 ]] && exit "$rc"

@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Las condiciones de ok() se evaluan con eval: shellcheck no ve esos usos
 # shellcheck disable=SC2034
-# Tests de integracion de toggle-proxy.sh con curl, dig y date falsos
-# (tests/integration/bin). Nunca llaman a Cloudflare ni a Telegram de verdad.
+# Tests de integracion con curl, dig y date falsos (tests/integration/bin).
+# Nunca llaman a Cloudflare ni a Telegram de verdad.
+#   IMPL=bash (por defecto): toggle-proxy.sh con los stubs en el PATH
+#   IMPL=rust: el binario (RUST_BIN, por defecto target/release/laliga-toggle)
+#              contra tests/integration/mock_server.py, que responde con los
+#              mismos stubs; la hora se fija con TOGGLE_TEST_NOW_FILE
+#   KEEP_RUNS=<dir>: guarda el registro normalizado de cada caso (paridad)
 # Uso: bash tests/test-integration.sh [patron]
 #      TEST_BASH=/bin/bash bash tests/test-integration.sh   (bash 3)
 set -uo pipefail
@@ -10,9 +15,29 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STUB_BIN="${ROOT_DIR}/tests/integration/bin"
 TEST_BASH="${TEST_BASH:-bash}"
+IMPL="${IMPL:-bash}"
+RUST_BIN="${RUST_BIN:-${ROOT_DIR}/target/release/laliga-toggle}"
 PATTERN="${1:-}"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/toggle-it.XXXXXX")"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+# Sin "//" (TMPDIR de macOS acaba en "/"): las rutas del log se comparan entre implementaciones
+TMP_ROOT="$(cd "$TMP_ROOT" && pwd)"
+MOCK_PID=""
+cleanup_all() {
+    [[ -n "$MOCK_PID" ]] && kill "$MOCK_PID" 2>/dev/null
+    rm -rf "$TMP_ROOT"
+}
+trap cleanup_all EXIT
+
+if [[ "$IMPL" == rust ]]; then
+    [[ -x "$RUST_BIN" ]] || { echo "No existe $RUST_BIN (cargo build --release)"; exit 1; }
+    : > "${TMP_ROOT}/mock_hdata"
+    python3 "${ROOT_DIR}/tests/integration/mock_server.py" --ctl "${TMP_ROOT}/mock_hdata" \
+        --ports "${TMP_ROOT}/mock.ports" &
+    MOCK_PID=$!
+    for _ in $(seq 1 100); do [[ -s "${TMP_ROOT}/mock.ports" ]] && break; sleep 0.05; done
+    read -r MOCK_HTTP MOCK_DNS < "${TMP_ROOT}/mock.ports"
+    MOCK_URL="http://127.0.0.1:${MOCK_HTTP}"
+fi
 
 pass=0
 fail=0
@@ -27,8 +52,13 @@ setup() {
     APP="${CASE_DIR}/app"
     HDATA="${CASE_DIR}/data"
     mkdir -p "${APP}/lib" "${APP}/state" "${HDATA}/dns"
-    cp "${ROOT_DIR}/toggle-proxy.sh" "${APP}/"
-    cp "${ROOT_DIR}"/lib/*.sh "${APP}/lib/"
+    if [[ "$IMPL" == rust ]]; then
+        ln -f "$RUST_BIN" "${APP}/laliga-toggle" 2>/dev/null || cp "$RUST_BIN" "${APP}/laliga-toggle"
+        printf '%s\n' "$HDATA" > "${TMP_ROOT}/mock_hdata"
+    else
+        cp "${ROOT_DIR}/toggle-proxy.sh" "${APP}/"
+        cp "${ROOT_DIR}"/lib/*.sh "${APP}/lib/"
+    fi
     STATE="${APP}/state/proxy_disabled.json"
     IPS="${APP}/state/proxy_disabled_ips.json"
     CLEAR="${APP}/state/proxy_disabled_clear.json"
@@ -67,22 +97,67 @@ st() {
         '{zone_id: "Z", domain: $d, record_id: $id, name: $name, type: "A", content: "203.0.113.20", disabled_at: $ts}'
 }
 
+# Variables y orden para ejecutar la implementacion elegida
+impl_env() {
+    if [[ "$IMPL" == rust ]]; then
+        printf '%s\n' "TOGGLE_TEST_CF_API_BASE=${MOCK_URL}/cf/client/v4" \
+            "TOGGLE_TEST_TELEGRAM_API_BASE=${MOCK_URL}/tg" \
+            "HAYAHORA_API=${MOCK_URL}/hayahora/estado/data.json" \
+            "TOGGLE_TEST_DNS_SERVER=127.0.0.1:${MOCK_DNS}" \
+            "TOGGLE_TEST_NOW_FILE=${HDATA}/now"
+    fi
+}
+app_cmd() { # app_cmd <ruta de la app>
+    if [[ "$IMPL" == rust ]]; then
+        printf '%s\n' "$1/laliga-toggle" once
+    else
+        printf '%s\n' "$TEST_BASH" "$1/toggle-proxy.sh"
+    fi
+}
+
+# Registro normalizado de una ejecucion para comparar implementaciones:
+# salida y log, llamadas HTTP, mensajes de Telegram y ficheros de state.
+record_run() {
+    local f
+    {
+        printf '%s\nexit=%s\n' "$OUT" "$RC"
+        echo "--- calls"
+        cat "${HDATA}/calls.log" 2>/dev/null
+        echo "--- telegram"
+        cat "${HDATA}/telegram.log" 2>/dev/null
+        echo "--- state dir"
+        for f in "$(dirname "$STATE")"/* "${CASE_DIR}"/custom/*; do
+            [[ -e "$f" ]] || continue
+            [[ "$f" == */toggle-proxy.log* ]] && continue
+            printf '%s: %s\n' "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
+        done
+        echo "--- records"
+        cat "${HDATA}/records.json" 2>/dev/null
+    } | sed -E -e "s#${CASE_DIR}#<CASE>#g" -e 's/\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\]/[TS]/g' \
+            -e 's/PID [0-9]+/PID N/g' \
+            -e "s#${MOCK_URL:-http://mock.invalid}/hayahora/#https://hayahora.futbol/#g" \
+        >> "${CASE_DIR}/runs.log"
+}
+
 # run_app [VAR=valor]...: ejecuta el script con entorno hermetico
 run_app() {
     : > "${HDATA}/calls.log"
     : > "${HDATA}/telegram.log"
     : > "${HDATA}/dig.log"
+    local cmd=() extra=()
+    while IFS= read -r line; do cmd+=("$line"); done < <(app_cmd "$APP")
+    while IFS= read -r line; do [[ -n "$line" ]] && extra+=("$line"); done < <(impl_env)
     OUT="$(env -i PATH="${STUB_BIN}:${PATH}" HOME="${HOME:-/tmp}" TZ="${TZ:-UTC}" HDATA="$HDATA" \
         DOMAINS="Z:example.test" CLOUDFLARE_API_TOKEN=FAKE TELEGRAM_BOT_TOKEN=FAKE TELEGRAM_CHAT_ID=1 \
         DRY_RUN=false MIN_CLEAR_MINUTES=15 MAX_DISABLED_HOURS=12 \
-        "$@" "$TEST_BASH" "${APP}/toggle-proxy.sh" 2>&1)"
+        ${extra[@]+"${extra[@]}"} "$@" "${cmd[@]}" 2>&1)"
     RC=$?
     # El log del fichero incluye lo que el script manda a /dev/null por stdout
     if [[ -f "$LOG" ]]; then
         OUT="${OUT}"$'\n'"$(cat "$LOG")"
         [[ -n "${KEEP_LOG:-}" ]] || : > "$LOG"
     fi
-    printf '%s\nexit=%s\n' "$OUT" "$RC" >> "${CASE_DIR}/runs.log"
+    record_run
 }
 
 patches() { grep -c "^PATCH [^ ]*/dns_records/$1 " "${HDATA}/calls.log"; }
@@ -289,9 +364,13 @@ t_numeric_defaults_when_unset() {
     setup defaults-unset
     overdue_state
     feed_raw 'down'
+    local cmd=() extra=()
+    while IFS= read -r line; do cmd+=("$line"); done < <(app_cmd .)
+    while IFS= read -r line; do [[ -n "$line" ]] && extra+=("$line"); done < <(impl_env)
     OUT="$(cd "$APP" && env -i PATH="${STUB_BIN}:${PATH}" HDATA="$HDATA" DOMAINS=Z:example.test \
-        CLOUDFLARE_API_TOKEN=FAKE "$TEST_BASH" ./toggle-proxy.sh 2>&1)"
+        CLOUDFLARE_API_TOKEN=FAKE ${extra[@]+"${extra[@]}"} "${cmd[@]}" 2>&1)"
     RC=$?
+    record_run
     ok "sin MAX_DISABLED_HOURS ni MIN_CLEAR_MINUTES usa los defaults" '[[ $RC == 0 ]] && out_has "Superado limite de 12h"'
 }
 
@@ -780,6 +859,17 @@ for t in $(declare -F | awk '{print $3}' | grep '^t_'); do
     "$t"
 done
 
+if [[ -n "${KEEP_RUNS:-}" ]]; then
+    mkdir -p "$KEEP_RUNS"
+    for d in "$TMP_ROOT"/*/; do
+        [[ -f "${d}runs.log" ]] && cp "${d}runs.log" "${KEEP_RUNS}/$(basename "$d").log"
+    done
+fi
+
 echo
-echo "Integracion ($TEST_BASH): $pass ok, $fail fallos"
+if [[ "$IMPL" == rust ]]; then
+    echo "Integracion (rust $(basename "$RUST_BIN")): $pass ok, $fail fallos"
+else
+    echo "Integracion ($TEST_BASH): $pass ok, $fail fallos"
+fi
 [[ "$fail" -eq 0 ]]
