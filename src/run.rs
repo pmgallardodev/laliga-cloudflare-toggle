@@ -19,7 +19,7 @@ use crate::env::Env;
 use crate::feed::{self, Feed};
 use crate::http::Http;
 use crate::ipmatch::{self, canon_name, epoch_of, in_scope, parse_uint, restore_due, tg_part};
-use crate::log::Logger;
+use crate::log::{sanitize, Logger, MAX_FIELD};
 use crate::state::{self, atomic_write, compact, jq_alt, jq_raw, Paths};
 
 /// Set by the signal thread on TERM/INT; checked between external calls.
@@ -341,6 +341,7 @@ impl Run {
             code.len() == 3 && code.starts_with('4') && code.bytes().all(|b| b.is_ascii_digit());
         if is_4xx && code != "429" {
             let what = desc.unwrap_or_else(|| format!("HTTP {code}"));
+            let what = sanitize(&what, MAX_FIELD);
             self.log.error(&format!(
                 "Telegram rechazo la notificacion: {what}. Se descarta."
             ));
@@ -353,6 +354,7 @@ impl Run {
                 response.chars().take(200).collect::<String>()
             )
         });
+        let what = sanitize(&what, MAX_FIELD);
         self.log.error(&format!(
             "Telegram rechazo la notificacion: {what}. Se reintentara."
         ));
@@ -787,7 +789,7 @@ impl Run {
             let errors = match body.as_ref().and_then(|b| b.as_object()) {
                 Some(o) => match o.get("errors") {
                     None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
-                    Some(e) => format!(" {}", compact(e)),
+                    Some(e) => format!(" {}", sanitize(&compact(e), MAX_FIELD * 3)),
                 },
                 None => String::new(),
             };
@@ -809,7 +811,7 @@ impl Run {
             let errors = match &body {
                 Some(Value::Object(o)) => o
                     .get("errors")
-                    .map(compact)
+                    .map(|e| sanitize(&compact(e), MAX_FIELD * 3).into_owned())
                     .unwrap_or_else(|| "null".into()),
                 Some(Value::Null) => "null".into(),
                 _ => String::new(),
@@ -1014,7 +1016,7 @@ impl Run {
             if w_name.is_empty() || self.is_protected_domain(&w_name) {
                 continue;
             }
-            self.log.warn(&format!("  [PARCIAL] {w_text}"));
+            self.log.warn(&format!("  [PARCIAL] {}", sanitize(&w_text, MAX_FIELD * 2)));
             self.domain_partial.push_str(&format!("  - {w_text}\n"));
         }
         if targets.is_empty() {
@@ -1545,15 +1547,16 @@ impl Run {
                             if m.rule == ipmatch::Rule::Exact {
                                 self.log.warn(&format!(
                                     "  [exact] {} bloquea {} (IP nuestra)",
-                                    m.isp, m.ip
+                                    sanitize(&m.isp, MAX_FIELD),
+                                    sanitize(&m.ip, MAX_FIELD)
                                 ));
                             } else {
                                 self.log.warn(&format!(
                                     "  [{}] {} bloquea {} (mismo bloque que nuestra {})",
                                     m.rule.as_str(),
-                                    m.isp,
-                                    m.ip,
-                                    m.cand
+                                    sanitize(&m.isp, MAX_FIELD),
+                                    sanitize(&m.ip, MAX_FIELD),
+                                    sanitize(&m.cand, MAX_FIELD)
                                 ));
                             }
                         }
@@ -1596,7 +1599,8 @@ impl Run {
                         Some(t) => t,
                         None => {
                             self.log.error(&format!(
-                                "  disabled_at='{ts_raw}' ilegible en el state de {domain}. Se da por vencido el timeout."
+                                "  disabled_at='{}' ilegible en el state de {domain}. Se da por vencido el timeout.",
+                                sanitize(&ts_raw, MAX_FIELD)
                             ));
                             0
                         }
