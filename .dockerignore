@@ -1,0 +1,9 @@
+.git
+.codegraph
+.env
+target
+state
+logs
+odd
+tests
+benches
