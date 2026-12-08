@@ -231,6 +231,35 @@ Intentional changes added: `lock-dead` (fresh Bash lock with a PID unknown here 
 `lock-dead-old` (same break, reason "tiene mas de 30 minutos" instead of "PID N ya no existe");
 DRY_RUN other than true/false and unsupported `.env` syntax refuse to run (Bash went live).
 
+## Shadow test on hermes-vps (team lead, image 066a704, 2026-12-08)
+
+Decisions and non-IP log lines identical; Bash ~10.5 s vs Rust ~1.05 s per run. But the
+`IPs candidatas` sets of Rust varied between runs (Bash 15,13,13,15,5,5,5 every run; Rust lost or
+gained IPs, e.g. lost 188.114.96.12/97.12 and 2a06:98c1:3120::c/3121::c for radardetrenes.com).
+
+Findings (from the Mac):
+- ECS encoding is not the cause: our OPT RDATA is byte-identical to `dig +subnet` (captured dig
+  9.10.6 query bytes; test `ecs_option_is_byte_identical_to_dig` passes on the old resolver too).
+- From Spain every resolver (system, 1.1.1.1, 8.8.8.8, 9.9.9.9, Google with each ECS subnet) and
+  even foreign ECS subnets return the same answers (Cloudflare's authoritative ignores ECS; the
+  answer follows the resolver's egress), so the variance cannot be reproduced here: 10 runs of
+  `benches/dns-compare.sh` on 8 domains are identical (4,4,4,4,5,4,0,4 every run, no IP only on
+  either side).
+- Likely cause on the VPS: the old resolver sent every query of a run from one UDP socket, i.e.
+  one flow per resolver; anycast resolvers pick a backend per flow (each with its own cache and
+  egress), whereas each `dig` process used a new source port. Plus no resend when a datagram was
+  lost (100+ queries in a burst).
+
+Fix `571b412`: one socket (source port) per query, at most 8 in flight per server, one resend on
+silence within the 6 s batch deadline. RED on the previous resolver:
+`every_query_uses_its_own_source_port` (1 port for 20 queries) and `a_lost_datagram_is_sent_again`
+failed; GREEN now. `405b225`: `laliga-toggle resolve [-v]` and `benches/dns-compare.sh` to verify on
+the VPS. 8 domains resolve in 0.10-0.18 s from the Mac. run-all: cargo test 48/0, integration
+147/0, loop 16/0, parity 65/65.
+
+Pending: re-run the comparison on hermes-vps (`bash benches/dns-compare.sh 10 <domains>` with the
+new binary, or `laliga-toggle resolve -v` inside the container to see which query returns each IP).
+
 ## Next step
 
 Owner review of the branch; build the image on a host with Docker, run it once with
