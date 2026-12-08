@@ -88,7 +88,7 @@ hayahora.futbol a veces alterna entre ejecuciones las IPs vecinas de un mismo bl
 - **Multi-dominio**: gestiona todos tus dominios de Cloudflare a la vez
 - **Notificaciones Telegram**: avisa cuando desactiva y cuando reactiva, sin repetir la alerta mientras el bloqueo sigue. Los mensajes que fallan se reintentan desde una bandeja de salida
 - **Sin parpadeo**: espera `MIN_CLEAR_MINUTES` libre antes de reactivar el proxy
-- **Lock atomico**: un directorio creado con `mkdir` impide ejecuciones concurrentes
+- **Lock del kernel**: un `flock` sobre `state/toggle-proxy.lock` impide dos ejecuciones a la vez, tambien entre contenedores que comparten el volumen de state
 - **Ligero**: un binario estatico; una comprobacion de 8 dominios tarda ~0,3 s y ~0,1 s de CPU (la version Bash, ~4 s y ~2 s de CPU); el feed se valida y se lee en una sola pasada sin cargarlo entero en memoria
 - **Timeout de seguridad**: si hayahora.futbol se cae, restaura el proxy tras 12h maximo
 - **Log acotado**: rota el log por tamano (`LOG_MAX_BYTES`)
@@ -189,6 +189,24 @@ docker run -d \
 
 En **Coolify**: crear recurso Docker, apuntar al repo, configurar variables de entorno desde la UI, y anadir volumen persistente `/app/state`.
 
+Comprobar la imagen antes de desplegarla (el `docker build` ya falla si el binario no es estatico):
+
+```bash
+docker build -t laliga-cloudflare-toggle:rust .
+docker run --rm laliga-cloudflare-toggle:rust --version
+docker image ls laliga-cloudflare-toggle:rust                  # ~2 MB
+# Una comprobacion en modo prueba sobre una COPIA del volumen de state
+docker run --rm -e DRY_RUN=true -e DOMAINS="zone_id:dominio.com" \
+  -v "$PWD/state-copia:/app/state" laliga-cloudflare-toggle:rust once
+# El bucle, con margen para parar y su healthcheck
+docker run -d --name laliga --stop-timeout 45 --env-file .env \
+  -v laliga-state:/app/state laliga-cloudflare-toggle:rust
+docker inspect --format '{{.State.Health.Status}}' laliga       # healthy a los ~60 s
+docker stop laliga && docker logs laliga | tail -3              # "Senal TERM: saliendo."
+```
+
+Si el compose de Coolify define su propio `healthcheck` o `command` con `sh`, `stat` o `./entrypoint.sh`, hay que quitarlo: la imagen no tiene shell y ya trae `HEALTHCHECK ["/app/laliga-toggle", "healthcheck"]`.
+
 > **Importante**: el volumen `/app/state` debe persistir entre redeploys para que el script sepa que registros desactivo.
 
 La imagen es `scratch` con el binario en `/app/laliga-toggle`, los directorios `/app/logs` y `/app/state` y `/tmp` para el latido. No lleva shell: el `HEALTHCHECK` es `laliga-toggle healthcheck`. Tampoco necesita certificados del sistema (lleva los de Mozilla dentro). Las rutas, las variables y el formato de los ficheros de `state/` no cambian, asi que se puede desplegar sobre el volumen de la version Bash sin que nada se active o desactive por el cambio.
@@ -216,7 +234,8 @@ La imagen es `scratch` con el binario en `/app/laliga-toggle`, los directorios `
 | Crash mid-enable | Registros rehabilitados se borran del state uno a uno. Siguiente ejecucion retoma los pendientes |
 | Restauracion parcial | Cada registro restaurado se cuenta y se alerta aunque otros del dominio fallen; la alerta indica cuantos siguen en gris |
 | Registro eliminado en Cloudflare (404 / 81044) | Se da por resuelto, con una linea de log |
-| Ejecucion concurrente | Lock atomico `state/toggle-proxy.lock.d` (con `mkdir`) y PID dentro. Se considera huerfano si el PID ya no existe, si es el del propio proceso (el bucle se reinicio tras un fallo) o si tiene mas de 30 minutos |
+| Ejecucion concurrente | `flock` exclusivo sobre `state/toggle-proxy.lock` (el kernel lo libera si el proceso muere; vale entre contenedores del mismo host que comparten el volumen, p.ej. durante un despliegue). Ademas se toma el lock de la version Bash, `state/toggle-proxy.lock.d` (con `mkdir` y PID dentro), para que un contenedor Bash antiguo espere; uno que haya dejado la version Bash se respeta hasta que tiene mas de 30 minutos (su PID puede ser de otro contenedor) |
+| `.env` con sintaxis no admitida o `DRY_RUN` distinto de `true`/`false` | `ERROR` y salida con 1 sin tocar nada. Se admiten `$VAR`, `${VAR}` y `${VAR:-x}`, `${VAR-x}`, `${VAR:=x}`, `${VAR=x}`, `${VAR:+x}`, `${VAR+x}` como en Bash; `$(...)`, comillas invertidas, otros `${...}` u ordenes no |
 | hayahora.futbol caido, HTTP de error, cuerpo vacio o con otra forma | Cuenta como feed no disponible: no toca nada (fail-safe), reinicia el contador de libre y, si el proxy lleva mas de `MAX_DISABLED_HOURS` desactivado, lo restaura por timeout |
 | `disabled_at` ISO antiguo (`...Z`) | Se interpreta siempre como UTC, sin depender de `date` (GNU, BusyBox o BSD). Uno ilegible se registra como `ERROR` y se da por vencido: nunca espera para siempre |
 | State de una version anterior | Los registros sin campo `domain` se asignan por nombre; un archivo de IPs antiguo (lista) se aplica a todos los dominios; sin archivo de IPs se usa el check amplio de Cloudflare |

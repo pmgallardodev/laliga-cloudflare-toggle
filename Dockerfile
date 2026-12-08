@@ -5,6 +5,9 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# crt-static is musl's default; set it explicitly so a toolchain change can
+# never produce a dynamic binary (it would not start in scratch)
+ENV RUSTFLAGS="-C target-feature=+crt-static"
 RUN cargo build --release --locked \
     && mkdir -p /out/app/logs /out/app/state /out/tmp \
     && chmod 1777 /out/tmp \
@@ -14,6 +17,9 @@ RUN cargo build --release --locked \
 FROM scratch
 COPY --from=build /out/ /
 WORKDIR /app
+# Smoke test at build time: scratch has no dynamic loader, so this only
+# succeeds with a static binary
+RUN ["/app/laliga-toggle", "--version"]
 
 # Intervalo en segundos entre ejecuciones (por defecto 5 min)
 ENV CHECK_INTERVAL=300
