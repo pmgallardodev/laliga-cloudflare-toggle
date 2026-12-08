@@ -3,3 +3,4 @@ state/*.json
 logs/*.log
 *.bak
 *.tmp
+/target

@@ -1,0 +1,38 @@
+[package]
+name = "laliga-cloudflare-toggle"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Turns the Cloudflare proxy off while LaLiga blocks our IPs and back on afterwards"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "laliga-toggle"
+path = "src/main.rs"
+
+[dependencies]
+# HTTPS client for Cloudflare, Telegram and the hayahora feed. Blocking, no
+# async runtime; rustls with bundled webpki roots, so the image needs no CA
+# store. gzip replaces curl --compressed (the feed is ~5.8 MB, ~0.6 MB gzip).
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+# ring as the rustls crypto provider: pure Rust + small C/asm, builds on musl
+# without cmake (the default aws-lc-rs needs cmake and is larger).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# JSON for the API, the feed and the state files. preserve_order keeps the key
+# order of existing state entries, so rewritten files stay byte-compatible
+# with what jq wrote.
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+# TERM/INT without polling (self-pipe thread) for graceful shutdown.
+signal-hook = "0.4"
+# localtime_r for log timestamps (same TZ behaviour as `date` on musl), kill(pid, 0)
+# for the stale lock check and getpid.
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
