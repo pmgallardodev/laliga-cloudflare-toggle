@@ -137,6 +137,35 @@ impl Resolver {
         results
     }
 
+    /// Every query `rounds` times, answers united per query (index-aligned
+    /// with `queries`). The first pass is a complete `resolve` (with its
+    /// resend) exactly as `rounds = 1`; the repeats only run in the time left
+    /// before `deadline`, pass after pass, so they can add answers but never
+    /// take budget or slots from a first query.
+    pub fn resolve_rounds(
+        &self,
+        queries: &[Query],
+        rounds: usize,
+        deadline: Instant,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Vec<String>> {
+        let mut united = self.resolve(queries, deadline, cancel);
+        let extra = rounds.max(1) - 1;
+        if extra > 0 && !queries.is_empty() && Instant::now() < deadline && !cancel() {
+            // Pass-major: every query once more before any query a third time
+            let again: Vec<Query> = (0..extra).flat_map(|_| queries.iter().cloned()).collect();
+            let answers = self.resolve(&again, deadline, cancel);
+            for (k, a) in answers.into_iter().enumerate() {
+                united[k % queries.len()].extend(a);
+            }
+        }
+        for u in &mut united {
+            u.sort();
+            u.dedup();
+        }
+        united
+    }
+
     fn target(&self, server: Server, round: usize) -> SocketAddr {
         if let Some(s) = self.override_server {
             return s;
@@ -968,6 +997,76 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(seen_b.lock().unwrap().len(), 2);
+    }
+
+    /// Answers every query after `delay`, concurrently (one thread per query).
+    fn slow_server(delay: Duration, stop: Arc<AtomicBool>) -> SocketAddr {
+        let u = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let addr = u.local_addr().unwrap();
+        u.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok((n, from)) = u.recv_from(&mut buf) {
+                    let q = buf[..n].to_vec();
+                    let u2 = u.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(delay);
+                        let _ = u2.send_to(&reply(&q, false, Some([104, 16, 1, 2])), from);
+                    });
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn rounds_send_every_query_again_with_time_left() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, seen) = recording_server(false, stop.clone());
+        let out = Resolver::new(Some(addr)).resolve_rounds(
+            &queries(4),
+            3,
+            Instant::now() + Duration::from_secs(3),
+            &|| false,
+        );
+        stop.store(true, Ordering::SeqCst);
+        assert!(out.iter().all(|a| a == &["104.16.1.2".to_string()]));
+        assert_eq!(seen.lock().unwrap().len(), 12, "4 queries x 3 rounds");
+    }
+
+    #[test]
+    fn repeats_never_starve_a_first_pass() {
+        // 3 domains x 18 lookups against a resolver that takes 300 ms per
+        // answer, 8 in flight: one pass fits the 3 s budget, three
+        // interleaved passes do not reach the last domain
+        let stop = Arc::new(AtomicBool::new(false));
+        let addr = slow_server(Duration::from_millis(300), stop.clone());
+        let r = Resolver::new(Some(addr));
+        let base: Vec<Query> = (0..3)
+            .flat_map(|d| {
+                (0..18).map(move |k| Query {
+                    server: Server::System,
+                    name: format!("q{k}.d{d}.example.test"),
+                    qtype: TYPE_A,
+                    ecs: None,
+                })
+            })
+            .collect();
+        let budget = Duration::from_secs(3);
+        let one = r.resolve_rounds(&base, 1, Instant::now() + budget, &|| false);
+        let three = r.resolve_rounds(&base, 3, Instant::now() + budget, &|| false);
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            one.iter().all(|a| !a.is_empty()),
+            "rounds=1 answers everything"
+        );
+        for (k, (a1, a3)) in one.iter().zip(&three).enumerate() {
+            assert!(
+                a1.iter().all(|ip| a3.contains(ip)),
+                "query {k}: rounds=3 lost answers of rounds=1"
+            );
+        }
     }
 
     #[test]

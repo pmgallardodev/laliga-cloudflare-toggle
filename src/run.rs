@@ -971,10 +971,16 @@ impl Run {
 
     // --- Candidates -----------------------------------------------------
 
-    /// One DNS batch in the foreground, bounded by DNS_DEADLINE and a signal.
+    /// One DNS batch in the foreground (DNS_QUERY_ROUNDS passes), bounded by
+    /// DNS_DEADLINE and a signal.
     fn resolve(&self, queries: &[Query]) -> Vec<Vec<String>> {
         let cancelled = || INTERRUPTED.load(Ordering::SeqCst);
-        Resolver::new(self.dns_override).resolve(queries, Instant::now() + DNS_DEADLINE, &cancelled)
+        Resolver::new(self.dns_override).resolve_rounds(
+            queries,
+            self.dns_rounds,
+            Instant::now() + DNS_DEADLINE,
+            &cancelled,
+        )
     }
 
     fn resolve_child_candidates(&mut self, zone_id: &str, domain: &str) -> Step<Vec<String>> {
@@ -1014,7 +1020,6 @@ impl Run {
             }
         }
         self.checkpoint()?;
-        let queries = repeated(queries, self.dns_rounds);
         Ok(cloudflare_only(self.resolve(&queries)))
     }
 
@@ -1592,9 +1597,7 @@ impl Run {
                     Some(c) => c,
                     None => {
                         self.checkpoint()?;
-                        cloudflare_only(
-                            self.resolve(&repeated(apex_queries(&domain), self.dns_rounds)),
-                        )
+                        cloudflare_only(self.resolve(&apex_queries(&domain)))
                     }
                 };
                 if c.is_empty() {
@@ -1937,14 +1940,15 @@ impl Run {
                 for (d, w) in names.iter().zip(&wanted) {
                     let start = queries.len();
                     if *w {
-                        queries.extend(repeated(apex_queries(d), rounds));
+                        queries.extend(apex_queries(d));
                     }
                     spans.push((*w, start, queries.len()));
                 }
                 let cancelled =
                     || stop.load(Ordering::SeqCst) || INTERRUPTED.load(Ordering::SeqCst);
-                let answers = Resolver::new(dns_override).resolve(
+                let answers = Resolver::new(dns_override).resolve_rounds(
                     &queries,
+                    rounds,
                     Instant::now() + DNS_DEADLINE,
                     &cancelled,
                 );
@@ -2000,12 +2004,13 @@ pub fn debug_resolve(args: &[String]) -> i32 {
     let env = Env::process();
     let resolver = Resolver::new(env.get("TOGGLE_TEST_DNS_SERVER").parse().ok());
     let rounds = dns_query_rounds(env.get("DNS_QUERY_ROUNDS")).0;
-    let per = 18 * rounds;
+    let per = 18;
     let mut queries = Vec::new();
     for d in &domains {
-        queries.extend(repeated(apex_queries(d), rounds));
+        queries.extend(apex_queries(d));
     }
-    let answers = resolver.resolve(&queries, Instant::now() + DNS_DEADLINE, &|| false);
+    let answers =
+        resolver.resolve_rounds(&queries, rounds, Instant::now() + DNS_DEADLINE, &|| false);
     for (n, d) in domains.iter().enumerate() {
         let part = &answers[n * per..(n + 1) * per];
         if verbose {
@@ -2041,14 +2046,6 @@ fn dns_query_rounds(raw: &str) -> (usize, bool) {
         Some(n) => (n as usize, true),
         None => (DEFAULT_DNS_QUERY_ROUNDS, false),
     }
-}
-
-/// Each query `rounds` times in a row.
-fn repeated(queries: Vec<Query>, rounds: usize) -> Vec<Query> {
-    queries
-        .into_iter()
-        .flat_map(|q| std::iter::repeat_n(q, rounds.max(1)))
-        .collect()
 }
 
 /// The 18 apex lookups of a domain: system, 1.1.1.1, 8.8.8.8, 9.9.9.9 and
@@ -2274,17 +2271,9 @@ mod tests {
     }
 
     #[test]
-    fn each_query_is_repeated_and_answers_are_united() {
-        let q = repeated(apex_queries("example.test"), 3);
-        assert_eq!(q.len(), 54);
-        // Each (resolver, type, ECS) query appears 3 times in a row
-        for chunk in q.chunks(3) {
-            assert!(chunk.iter().all(|x| x.server == chunk[0].server
-                && x.qtype == chunk[0].qtype
-                && x.ecs == chunk[0].ecs));
-        }
-        assert_eq!(repeated(apex_queries("example.test"), 1).len(), 18);
-        // Rotating answers from the repeats are united, sorted and unique
+    fn answers_are_united_and_cloudflare_only() {
+        // Rotating answers from the DNS_QUERY_ROUNDS passes are united,
+        // sorted and unique
         let answers = vec![
             vec!["188.114.96.5".to_string()],
             vec!["188.114.96.12".to_string(), "188.114.96.5".to_string()],
