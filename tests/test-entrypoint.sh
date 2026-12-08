@@ -2,15 +2,16 @@
 # Tests del bucle (entrypoint.sh o `laliga-toggle run`): senales TERM/INT,
 # espera a la comprobacion en curso, sleep interrumpible, CHECK_INTERVAL,
 # latido y healthcheck.
-#   IMPL=bash (por defecto): entrypoint.sh; ademas de los escenarios con la app
-#              real, unos con un toggle-proxy.sh falso
-#   IMPL=rust: el binario contra tests/integration/mock_server.py
+#   IMPL=rust (por defecto): el binario contra tests/integration/mock_server.py
+#   IMPL=bash: entrypoint.sh de la version anterior (en BASH_SRC); ademas de los
+#              escenarios con la app real, unos con un toggle-proxy.sh falso
 # Uso: bash tests/test-entrypoint.sh
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_BASH="${TEST_BASH:-bash}"
-IMPL="${IMPL:-bash}"
+IMPL="${IMPL:-rust}"
+BASH_SRC="${BASH_SRC:-$ROOT_DIR}"
 RUST_BIN="${RUST_BIN:-${ROOT_DIR}/target/release/laliga-toggle}"
 STUB_BIN="${ROOT_DIR}/tests/integration/bin"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/toggle-ep.XXXXXX")"
@@ -62,8 +63,8 @@ start_entrypoint() {
     local body="$2"
     shift 2
     mkdir -p "${D}/app/lib"
-    cp "${ROOT_DIR}/entrypoint.sh" "${D}/app/"
-    cp "${ROOT_DIR}"/lib/*.sh "${D}/app/lib/"
+    cp "${BASH_SRC}/entrypoint.sh" "${D}/app/"
+    cp "${BASH_SRC}"/lib/*.sh "${D}/app/lib/"
     printf '#!/usr/bin/env bash\nD=%q\n%s\n' "$D" "$body" > "${D}/app/toggle-proxy.sh"
     chmod +x "${D}/app/toggle-proxy.sh"
     env HEARTBEAT_FILE="${D}/heartbeat" CHECK_INTERVAL=30 "$@" \
@@ -103,8 +104,8 @@ start_app() {
             "TOGGLE_TEST_DNS_SERVER=127.0.0.1:${MOCK_DNS}")
         cmd=("${app}/laliga-toggle" run)
     else
-        cp "${ROOT_DIR}/entrypoint.sh" "${ROOT_DIR}/toggle-proxy.sh" "${app}/"
-        cp "${ROOT_DIR}"/lib/*.sh "${app}/lib/"
+        cp "${BASH_SRC}/entrypoint.sh" "${BASH_SRC}/toggle-proxy.sh" "${app}/"
+        cp "${BASH_SRC}"/lib/*.sh "${app}/lib/"
         cmd=("$TEST_BASH" "${app}/entrypoint.sh")
     fi
     env -i PATH="${STUB_BIN}:${PATH}" HOME="${HOME:-/tmp}" TZ=UTC HDATA="$h" \

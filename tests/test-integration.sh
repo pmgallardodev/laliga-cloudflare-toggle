@@ -3,10 +3,11 @@
 # shellcheck disable=SC2034
 # Tests de integracion con curl, dig y date falsos (tests/integration/bin).
 # Nunca llaman a Cloudflare ni a Telegram de verdad.
-#   IMPL=bash (por defecto): toggle-proxy.sh con los stubs en el PATH
-#   IMPL=rust: el binario (RUST_BIN, por defecto target/release/laliga-toggle)
-#              contra tests/integration/mock_server.py, que responde con los
-#              mismos stubs; la hora se fija con TOGGLE_TEST_NOW_FILE
+#   IMPL=rust (por defecto): el binario (RUST_BIN, por defecto
+#              target/release/laliga-toggle) contra tests/integration/mock_server.py,
+#              que responde con los mismos stubs; la hora se fija con TOGGLE_TEST_NOW_FILE
+#   IMPL=bash: la version Bash anterior (toggle-proxy.sh y lib/ en BASH_SRC;
+#              tests/parity.sh la saca del historial de git) con los stubs en el PATH
 #   KEEP_RUNS=<dir>: guarda el registro normalizado de cada caso (paridad)
 # Uso: bash tests/test-integration.sh [patron]
 #      TEST_BASH=/bin/bash bash tests/test-integration.sh   (bash 3)
@@ -15,7 +16,8 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STUB_BIN="${ROOT_DIR}/tests/integration/bin"
 TEST_BASH="${TEST_BASH:-bash}"
-IMPL="${IMPL:-bash}"
+IMPL="${IMPL:-rust}"
+BASH_SRC="${BASH_SRC:-$ROOT_DIR}"
 RUST_BIN="${RUST_BIN:-${ROOT_DIR}/target/release/laliga-toggle}"
 PATTERN="${1:-}"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/toggle-it.XXXXXX")"
@@ -56,8 +58,8 @@ setup() {
         ln -f "$RUST_BIN" "${APP}/laliga-toggle" 2>/dev/null || cp "$RUST_BIN" "${APP}/laliga-toggle"
         printf '%s\n' "$HDATA" > "${TMP_ROOT}/mock_hdata"
     else
-        cp "${ROOT_DIR}/toggle-proxy.sh" "${APP}/"
-        cp "${ROOT_DIR}"/lib/*.sh "${APP}/lib/"
+        cp "${BASH_SRC}/toggle-proxy.sh" "${APP}/"
+        cp "${BASH_SRC}"/lib/*.sh "${APP}/lib/"
     fi
     STATE="${APP}/state/proxy_disabled.json"
     IPS="${APP}/state/proxy_disabled_ips.json"

@@ -1,32 +1,39 @@
 #!/usr/bin/env bash
-# Ejecuta todos los tests con bash del PATH y, si existe, con /bin/bash (bash 3
-# en macOS). Uso: bash tests/run-all.sh
+# Ejecuta todos los tests: formato, clippy y unitarios de Rust, los escenarios
+# de integracion y del bucle contra el binario, y la paridad con la version
+# Bash anterior (sacada del historial de git). Uso: bash tests/run-all.sh
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-shells=(bash)
-if [[ -x /bin/bash ]] && [[ "$(/bin/bash -c 'echo $BASH_VERSION')" != "$(bash -c 'echo $BASH_VERSION')" ]]; then
-    shells+=(/bin/bash)
-fi
+cd "$ROOT_DIR" || exit 1
+LOG="$(mktemp "${TMPDIR:-/tmp}/run-all.XXXXXX")"
+trap 'rm -f "$LOG"' EXIT
 
 failed=()
-for sh in "${shells[@]}"; do
-    for t in "${ROOT_DIR}"/tests/test-*.sh; do
-        echo "=== $(basename "$t") ($sh) ==="
-        if TEST_BASH="$sh" "$sh" "$t" > "${TMPDIR:-/tmp}/run-all.$$.log" 2>&1; then
-            tail -1 "${TMPDIR:-/tmp}/run-all.$$.log"
-        else
-            grep -E '^(FAIL|  )' "${TMPDIR:-/tmp}/run-all.$$.log" | head -40
-            tail -1 "${TMPDIR:-/tmp}/run-all.$$.log"
-            failed+=("$(basename "$t") ($sh)")
-        fi
-    done
-done
-rm -f "${TMPDIR:-/tmp}/run-all.$$.log"
+step() { # step <nombre> <orden...>
+    local name="$1"
+    shift
+    echo "=== ${name} ==="
+    if "$@" > "$LOG" 2>&1; then
+        tail -1 "$LOG"
+    else
+        grep -E '^(FAIL|DIFF|error|  )' "$LOG" | head -40
+        tail -3 "$LOG"
+        failed+=("$name")
+    fi
+}
+
+step "cargo fmt --check" cargo fmt --check
+step "cargo clippy" cargo clippy --all-targets -- -D warnings
+step "cargo test" cargo test
+step "cargo build --release" cargo build --release
+step "test-integration.sh" bash tests/test-integration.sh
+step "test-entrypoint.sh" bash tests/test-entrypoint.sh
+step "parity.sh" bash tests/parity.sh
 
 echo
 if [[ ${#failed[@]} -gt 0 ]]; then
     echo "FALLAN: ${failed[*]}"
     exit 1
 fi
-echo "Todos los tests pasan (${shells[*]})"
+echo "Todos los tests pasan"

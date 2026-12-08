@@ -4,7 +4,9 @@
 
 Los ISPs espanoles bloquean IPs de Cloudflare durante los partidos de futbol. Si tu web usa el proxy de Cloudflare (nube naranja), **es inaccesible desde Espana** mientras dura el bloqueo.
 
-Este script detecta los bloqueos en tiempo real y desactiva el proxy CDN automaticamente. Cuando el partido termina, lo reactiva. Sin intervencion manual.
+Este programa detecta los bloqueos en tiempo real y desactiva el proxy CDN automaticamente. Cuando el partido termina, lo reactiva. Sin intervencion manual.
+
+Es un unico binario estatico en Rust (`laliga-toggle`, ~2 MB) sin dependencias externas: no lanza `curl`, `jq` ni `dig`. Sustituye a la version anterior en Bash con el mismo comportamiento (mismas variables, llamadas a Cloudflare, mensajes de Telegram, lineas de log y ficheros de state).
 
 ---
 
@@ -36,11 +38,13 @@ Este script detecta los bloqueos en tiempo real y desactiva el proxy CDN automat
 
 ### Deteccion de IPs (por que no basta con un `dig`)
 
-Las IPs anycast compartidas de Cloudflare cambian segun el resolver y la ubicacion. Si el script corre fuera de Espana, un `dig` a secas puede devolver `188.114.96.2` mientras los usuarios de Movistar o DIGI reciben `188.114.96.5`, que es la que esta bloqueada. Por eso, para cada dominio el script reune un **conjunto de IPs candidatas** (solo IPs de Cloudflare, A y AAAA) con la union de:
+Las IPs anycast compartidas de Cloudflare cambian segun el resolver y la ubicacion. Si el programa corre fuera de Espana, un `dig` a secas puede devolver `188.114.96.2` mientras los usuarios de Movistar o DIGI reciben `188.114.96.5`, que es la que esta bloqueada. Por eso, para cada dominio se reune un **conjunto de IPs candidatas** (solo IPs de Cloudflare, A y AAAA) con la union de las consultas equivalentes a:
 
-- `dig` del sistema
+- `dig` del sistema (primer `nameserver` de `/etc/resolv.conf`; si no responde, los siguientes)
 - `dig @1.1.1.1`, `dig @8.8.8.8` y `dig @9.9.9.9`
 - `dig @8.8.8.8 +subnet=<cidr>` con subredes de ISPs espanoles (EDNS Client Subnet): Movistar `80.58.0.0/16`, Vodafone `62.37.0.0/16`, Orange `90.160.0.0/16`, DIGI `79.116.0.0/16`, MasMovil `37.29.0.0/16`
+
+Las hace un resolver propio, todas a la vez y con un limite de 2 s (como `dig +time=2 +tries=1`): las 18 consultas de cada dominio, para todos los dominios, salen mientras se descarga el feed. Una respuesta truncada se repite por TCP.
 
 Solo cuentan IPs dentro de los rangos publicados en [cloudflare.com/ips](https://www.cloudflare.com/ips/) (IPv4 e IPv6), con pertenencia exacta al prefijo: una IP de origen como `108.162.1.2` no es de Cloudflare aunque empiece igual que `108.162.192.0/18`.
 
@@ -85,10 +89,11 @@ hayahora.futbol a veces alterna entre ejecuciones las IPs vecinas de un mismo bl
 - **Notificaciones Telegram**: avisa cuando desactiva y cuando reactiva, sin repetir la alerta mientras el bloqueo sigue. Los mensajes que fallan se reintentan desde una bandeja de salida
 - **Sin parpadeo**: espera `MIN_CLEAR_MINUTES` libre antes de reactivar el proxy
 - **Lock atomico**: un directorio creado con `mkdir` impide ejecuciones concurrentes
+- **Ligero**: un binario estatico; una comprobacion de 8 dominios tarda ~0,3 s y ~0,1 s de CPU (la version Bash, ~4 s y ~2 s de CPU); el feed se valida y se lee en una sola pasada sin cargarlo entero en memoria
 - **Timeout de seguridad**: si hayahora.futbol se cae, restaura el proxy tras 12h maximo
 - **Log acotado**: rota el log por tamano (`LOG_MAX_BYTES`)
 - **DRY_RUN**: modo prueba para verificar sin tocar nada
-- **Docker ready**: Dockerfile incluido para desplegar en Coolify, Railway, etc.
+- **Docker ready**: imagen `scratch` con solo el binario, para desplegar en Coolify, Railway, etc.
 
 ## Quickstart
 
@@ -96,12 +101,22 @@ hayahora.futbol a veces alterna entre ejecuciones las IPs vecinas de un mismo bl
 git clone https://github.com/victorcavero14/laliga-cloudflare-toggle.git
 cd laliga-cloudflare-toggle
 
+cargo build --release            # Rust 1.85 o posterior (https://rustup.rs)
+cp target/release/laliga-toggle .
+
 cp .env.example .env
 # Editar .env con tu token de Cloudflare y dominios
 
-chmod +x toggle-proxy.sh
-./toggle-proxy.sh
+./laliga-toggle once
 ```
+
+El binario lee `.env` de su propio directorio (como el script lo leia del suyo) y, por defecto, escribe en `logs/` y `state/` junto a el. Los valores de `.env` tienen prioridad sobre las variables de entorno y se releen en cada comprobacion.
+
+| Orden | Uso |
+|---|---|
+| `laliga-toggle once` | Una comprobacion (cron, pruebas). Sale con 0, con 1 si falta configuracion y con 143 si recibe TERM/INT |
+| `laliga-toggle run` | Bucle: una comprobacion cada `CHECK_INTERVAL` segundos (lo que hacia `entrypoint.sh`; es la orden por defecto) |
+| `laliga-toggle healthcheck` | Sale con 0 si el bucle ha tocado `HEARTBEAT_FILE` (`/tmp/heartbeat`) hace menos de 3 intervalos |
 
 ## Configuracion
 
@@ -157,7 +172,7 @@ crontab -e
 ```
 
 ```
-*/5 * * * * /ruta/a/laliga-cloudflare-toggle/toggle-proxy.sh >> /ruta/a/laliga-cloudflare-toggle/logs/cron.log 2>&1
+*/5 * * * * /ruta/a/laliga-cloudflare-toggle/laliga-toggle once >> /ruta/a/laliga-cloudflare-toggle/logs/cron.log 2>&1
 ```
 
 ### Docker / Coolify
@@ -176,7 +191,9 @@ En **Coolify**: crear recurso Docker, apuntar al repo, configurar variables de e
 
 > **Importante**: el volumen `/app/state` debe persistir entre redeploys para que el script sepa que registros desactivo.
 
-`docker stop` envia TERM al entrypoint, que lo reenvia a la comprobacion en curso, espera a que termine y sale con 0. Una llamada a Cloudflare puede tardar hasta 30 s, asi que conviene dar margen: `docker stop -t 45` (o `stop_grace_period: 45s` en Compose). Si aun asi se corta un PATCH, queda `pending` y la siguiente ejecucion lo reconcilia.
+La imagen es `scratch` con el binario en `/app/laliga-toggle`, los directorios `/app/logs` y `/app/state` y `/tmp` para el latido. No lleva shell: el `HEALTHCHECK` es `laliga-toggle healthcheck`. Tampoco necesita certificados del sistema (lleva los de Mozilla dentro). Las rutas, las variables y el formato de los ficheros de `state/` no cambian, asi que se puede desplegar sobre el volumen de la version Bash sin que nada se active o desactive por el cambio.
+
+`docker stop` envia TERM al bucle: la peticion en curso termina (una llamada a Cloudflare puede tardar hasta 30 s), la comprobacion se detiene en el siguiente paso, libera el lock y el proceso sale con 0. Conviene dar margen: `docker stop -t 45` (o `stop_grace_period: 45s` en Compose). Si aun asi se corta un PATCH, queda `pending` y la siguiente ejecucion lo reconcilia.
 
 ## Que registros DNS modifica
 
@@ -199,7 +216,7 @@ En **Coolify**: crear recurso Docker, apuntar al repo, configurar variables de e
 | Crash mid-enable | Registros rehabilitados se borran del state uno a uno. Siguiente ejecucion retoma los pendientes |
 | Restauracion parcial | Cada registro restaurado se cuenta y se alerta aunque otros del dominio fallen; la alerta indica cuantos siguen en gris |
 | Registro eliminado en Cloudflare (404 / 81044) | Se da por resuelto, con una linea de log |
-| Ejecucion concurrente | Lock atomico `state/toggle-proxy.lock.d` (con `mkdir`) y PID dentro. Se considera huerfano si el PID ya no existe o si tiene mas de 30 minutos |
+| Ejecucion concurrente | Lock atomico `state/toggle-proxy.lock.d` (con `mkdir`) y PID dentro. Se considera huerfano si el PID ya no existe, si es el del propio proceso (el bucle se reinicio tras un fallo) o si tiene mas de 30 minutos |
 | hayahora.futbol caido, HTTP de error, cuerpo vacio o con otra forma | Cuenta como feed no disponible: no toca nada (fail-safe), reinicia el contador de libre y, si el proxy lleva mas de `MAX_DISABLED_HOURS` desactivado, lo restaura por timeout |
 | `disabled_at` ISO antiguo (`...Z`) | Se interpreta siempre como UTC, sin depender de `date` (GNU, BusyBox o BSD). Uno ilegible se registra como `ERROR` y se da por vencido: nunca espera para siempre |
 | State de una version anterior | Los registros sin campo `domain` se asignan por nombre; un archivo de IPs antiguo (lista) se aplica a todos los dominios; sin archivo de IPs se usa el check amplio de Cloudflare |
@@ -207,22 +224,34 @@ En **Coolify**: crear recurso Docker, apuntar al repo, configurar variables de e
 | El log no se puede escribir (disco lleno, permisos) | No aborta la ejecucion: el state y las alertas siguen |
 | Telegram rechaza un mensaje | `429`, `5xx` o error de red: va a la bandeja de salida y se reintenta al empezar la siguiente ejecucion respetando `retry_after`. Otros `4xx`: `ERROR` con la `description` y se descarta |
 | hayahora.futbol alterna IPs vecinas | Histeresis: no rehabilita hasta `MIN_CLEAR_MINUTES` libre seguido |
-| `docker stop` | El entrypoint reenvia TERM, espera a la ejecucion en curso y sale con 0 |
+| `docker stop` | La peticion en curso termina, la comprobacion se detiene, libera el lock y el proceso sale con 0 |
 
 ## Estructura
 
 ```
 laliga-cloudflare-toggle/
-├── toggle-proxy.sh      # Script principal
-├── lib/ip-match.sh      # Funciones puras (rangos de Cloudflare, /24, /48, feed, fechas, numeros)
+├── src/
+│   ├── main.rs          # Ordenes run, once y healthcheck
+│   ├── run.rs           # Una comprobacion: lock, feed, decision por dominio, Cloudflare, alertas
+│   ├── entrypoint.rs    # Bucle, senales TERM/INT, latido y healthcheck
+│   ├── ipmatch.rs       # Funciones puras (rangos de Cloudflare, /24, /48, textos, fechas, numeros)
+│   ├── feed.rs          # Validacion y lectura en streaming del feed de hayahora
+│   ├── dns.rs           # Resolver DNS minimo (EDNS Client Subnet, consultas en paralelo)
+│   ├── http.rs          # Cliente HTTPS (ureq + rustls)
+│   ├── state.rs         # Ficheros de state, escritura atomica
+│   ├── env.rs           # Entorno y .env
+│   └── log.rs           # Log y rotacion
 ├── tests/
-│   ├── run-all.sh               # Ejecuta todos los tests (bash del PATH y /bin/bash)
-│   ├── test-ip-match.sh         # Tests unitarios de lib/ip-match.sh
-│   ├── test-integration.sh      # Escenarios completos con curl/dig/date falsos
-│   ├── test-entrypoint.sh       # Senales y CHECK_INTERVAL del entrypoint
-│   └── integration/bin/         # Stubs de curl, dig y date (nunca salen a la red)
-├── entrypoint.sh        # Entrypoint Docker (loop cada CHECK_INTERVAL)
-├── Dockerfile           # Alpine + bash + curl + jq + dig
+│   ├── run-all.sh               # fmt, clippy, cargo test, integracion, bucle y paridad
+│   ├── test-integration.sh      # Escenarios completos contra Cloudflare/Telegram/feed/DNS falsos
+│   ├── test-entrypoint.sh       # Senales, CHECK_INTERVAL, latido y healthcheck del bucle
+│   ├── parity.sh                # Compara cada escenario con la version Bash anterior
+│   └── integration/
+│       ├── mock_server.py       # HTTP y DNS falsos para el binario (responde con los stubs)
+│       └── bin/                 # Stubs de curl, dig y date (nunca salen a la red)
+├── benches/compare.sh   # Bash frente a Rust en una comprobacion real (DRY_RUN)
+├── Cargo.toml
+├── Dockerfile           # Build musl estatico + imagen scratch
 ├── .env.example         # Plantilla de configuracion
 ├── state/               # State files (persisten entre ejecuciones)
 │   ├── proxy_disabled.json      # Registros desactivados por el script
@@ -240,11 +269,16 @@ laliga-cloudflare-toggle/
 ## Tests
 
 ```bash
-bash tests/run-all.sh          # unitarios, integracion y entrypoint con bash y /bin/bash
-bash tests/test-integration.sh lock   # solo los escenarios cuyo nombre contiene "lock"
+bash tests/run-all.sh                  # todo: fmt, clippy, cargo test, integracion, bucle y paridad
+cargo test                             # unitarios (los de lib/ip-match.sh, portados uno a uno)
+cargo build --release && bash tests/test-integration.sh lock   # escenarios cuyo nombre contiene "lock"
+bash tests/parity.sh                   # mismos escenarios con la version Bash (del historial de git) y diff
+bash benches/compare.sh                # Bash frente a Rust en una comprobacion real en DRY_RUN
 ```
 
-Los tests de integracion copian el script a un directorio temporal y sustituyen `curl`, `dig` y `date` por stubs (`tests/integration/bin`): nunca llaman a Cloudflare ni a Telegram. Cubren feed invalido, CIDR, numeros con ceros, fechas legacy en otra zona horaria, nombres en mayusculas, renombrados, PATCH incierto, state corrupto, paginacion, caidas del feed, restauraciones parciales, apex en gris, avisos de mitigacion parcial, bandeja de Telegram, lock y rotacion del log.
+Los tests de integracion ejecutan el binario en un directorio temporal contra `tests/integration/mock_server.py`, que hace de Cloudflare, Telegram, hayahora y DNS respondiendo con los mismos stubs que usaba la version Bash (`tests/integration/bin`): nunca llaman a Cloudflare ni a Telegram. Para ello el binario acepta, solo en tests, `TOGGLE_TEST_CF_API_BASE`, `TOGGLE_TEST_TELEGRAM_API_BASE`, `TOGGLE_TEST_DNS_SERVER` y `TOGGLE_TEST_NOW_FILE`; sin ellas usa los valores de produccion. Cubren feed invalido, CIDR, numeros con ceros, fechas legacy en otra zona horaria, nombres en mayusculas, renombrados, PATCH incierto, state corrupto, paginacion, caidas del feed, restauraciones parciales, apex en gris, avisos de mitigacion parcial, bandeja de Telegram, lock, rotacion del log y senales.
+
+`tests/parity.sh` ejecuta cada escenario con las dos implementaciones y compara, ejecucion a ejecucion, el log (sin la hora), las llamadas HTTP, los mensajes de Telegram, los ficheros de state y los registros resultantes.
 
 ## Notificaciones Telegram
 

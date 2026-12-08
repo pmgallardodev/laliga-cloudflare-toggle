@@ -20,8 +20,14 @@ trap 'kill "${LOOP_PID:-0}" 2>/dev/null; rm -rf "$WORK"' EXIT
 
 [[ -x "$RUST_BIN" ]] || { echo "No existe $RUST_BIN (cargo build --release)"; exit 1; }
 mkdir -p "${WORK}/bash/lib" "${WORK}/rust"
-cp "${ROOT_DIR}/toggle-proxy.sh" "${WORK}/bash/" 2>/dev/null && cp "${ROOT_DIR}"/lib/*.sh "${WORK}/bash/lib/" \
-    || BASH_MISSING=1
+# The Bash version comes from git history (BASH_REF, default 3044833) when it
+# is not in the tree any more
+if [[ -f "${ROOT_DIR}/toggle-proxy.sh" ]]; then
+    cp "${ROOT_DIR}/toggle-proxy.sh" "${WORK}/bash/" && cp "${ROOT_DIR}"/lib/*.sh "${WORK}/bash/lib/"
+else
+    git -C "$ROOT_DIR" archive "${BASH_REF:-3044833}" toggle-proxy.sh lib | tar -x -C "${WORK}/bash" \
+        || BASH_MISSING=1
+fi
 cp "$RUST_BIN" "${WORK}/rust/laliga-toggle"
 
 # measure <label> <cmd...>: prints "wall user sys maxrss_kib footprint_kib"
