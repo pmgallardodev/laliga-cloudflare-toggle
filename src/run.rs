@@ -11,8 +11,9 @@ use serde_json::{Map, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::dns::{self, Query, Resolver, Server};
 use crate::env::Env;
@@ -34,6 +35,9 @@ const OUTBOX_MAX: usize = 20;
 const CF_MAX_PAGES: u64 = 50;
 const MAX_CANDIDATE_HOSTS: usize = 10;
 const LOCK_STALE_MINUTES: u64 = 30;
+/// Upper bound for one DNS batch: a 2 s UDP round, the next system
+/// nameservers if the first one is silent, and 2 s of TCP retries.
+const DNS_DEADLINE: Duration = Duration::from_secs(6);
 const DNS_RESOLVERS: [Ipv4Addr; 3] = [
     Ipv4Addr::new(1, 1, 1, 1),
     Ipv4Addr::new(8, 8, 8, 8),
@@ -962,8 +966,10 @@ impl Run {
 
     // --- Candidates -----------------------------------------------------
 
-    fn resolver(&self) -> Resolver {
-        Resolver::new(self.dns_override)
+    /// One DNS batch in the foreground, bounded by DNS_DEADLINE and a signal.
+    fn resolve(&self, queries: &[Query]) -> Vec<Vec<String>> {
+        let cancelled = || INTERRUPTED.load(Ordering::SeqCst);
+        Resolver::new(self.dns_override).resolve(queries, Instant::now() + DNS_DEADLINE, &cancelled)
     }
 
     fn resolve_child_candidates(&mut self, zone_id: &str, domain: &str) -> Step<Vec<String>> {
@@ -1003,7 +1009,7 @@ impl Run {
             }
         }
         self.checkpoint()?;
-        Ok(cloudflare_only(self.resolver().resolve(&queries)))
+        Ok(cloudflare_only(self.resolve(&queries)))
     }
 
     /// Partial mitigation warnings: "name\twarning".
@@ -1517,7 +1523,7 @@ impl Run {
                 return Ok(());
             }
         }
-        let mut prefetched = prefetch.map(|h| h.join().unwrap_or_default());
+        let mut prefetched = prefetch.map(Prefetch::join);
 
         // PASO 2 y 3
         let mut checked_domains = 0;
@@ -1572,7 +1578,7 @@ impl Run {
                     Some(c) => c,
                     None => {
                         self.checkpoint()?;
-                        cloudflare_only(self.resolver().resolve(&apex_queries(&domain)))
+                        cloudflare_only(self.resolve(&apex_queries(&domain)))
                     }
                 };
                 if c.is_empty() {
@@ -1884,11 +1890,7 @@ impl Run {
 
     /// Start resolving the apex of every domain that may need it, in the
     /// background. Index-aligned with `names`.
-    fn prefetch_candidates(
-        &self,
-        zone_ids: &[String],
-        names: &[String],
-    ) -> Option<JoinHandle<Vec<Option<Vec<String>>>>> {
+    fn prefetch_candidates(&self, zone_ids: &[String], names: &[String]) -> Option<Prefetch> {
         let state = self.read_state();
         let wanted: Vec<bool> = zone_ids
             .iter()
@@ -1907,7 +1909,9 @@ impl Run {
         }
         let names = names.to_vec();
         let dns_override = self.dns_override;
-        std::thread::Builder::new()
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let handle = std::thread::Builder::new()
             .name("dns".into())
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -1920,13 +1924,49 @@ impl Run {
                     }
                     spans.push((*w, start, queries.len()));
                 }
-                let answers = Resolver::new(dns_override).resolve(&queries);
+                let cancelled =
+                    || stop.load(Ordering::SeqCst) || INTERRUPTED.load(Ordering::SeqCst);
+                let answers = Resolver::new(dns_override).resolve(
+                    &queries,
+                    Instant::now() + DNS_DEADLINE,
+                    &cancelled,
+                );
                 spans
                     .into_iter()
                     .map(|(w, a, b)| w.then(|| cloudflare_only(answers[a..b].to_vec())))
                     .collect()
             })
-            .ok()
+            .ok()?;
+        Some(Prefetch {
+            cancel,
+            handle: Some(handle),
+        })
+    }
+}
+
+/// The background apex lookups. Never detached: dropping it (early return,
+/// signal) cancels the lookups and joins the thread, which takes at most
+/// one poll interval (100 ms).
+struct Prefetch {
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Vec<Option<Vec<String>>>>>,
+}
+
+impl Prefetch {
+    fn join(mut self) -> Vec<Option<Vec<String>>> {
+        self.handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 

@@ -19,7 +19,12 @@ use std::time::{Duration, Instant};
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
+/// dig +time=2 +tries=1: one UDP try per server, 2 s.
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// How often cancellation is checked while waiting.
+const POLL: Duration = Duration::from_millis(100);
+/// Truncated answers retried over TCP at the same time.
+const TCP_WORKERS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Server {
@@ -59,21 +64,28 @@ impl Resolver {
 
     /// Resolve a batch; returns the A/AAAA answers of each query (as text,
     /// the way dig prints them), empty on any failure.
-    pub fn resolve(&self, queries: &[Query]) -> Vec<Vec<String>> {
+    ///
+    /// Everything (UDP rounds, the fallback to the next system nameserver,
+    /// TCP retries of truncated answers) ends by `deadline`, and `cancel` is
+    /// polled at least every 100 ms, so the caller can always join quickly.
+    pub fn resolve(
+        &self,
+        queries: &[Query],
+        deadline: Instant,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Vec<String>> {
         let mut results = vec![Vec::new(); queries.len()];
-        let mut pending: Vec<usize> = Vec::new();
-        let mut targets: Vec<SocketAddr> = Vec::with_capacity(queries.len());
-        for (i, q) in queries.iter().enumerate() {
-            targets.push(self.target(q.server, 0));
-            pending.push(i);
-        }
+        let mut pending: Vec<usize> = (0..queries.len()).collect();
+        let mut targets: Vec<SocketAddr> =
+            queries.iter().map(|q| self.target(q.server, 0)).collect();
         // Round 0 to every server; then system queries that got no answer
-        // move on to the next nameserver.
+        // move on to the next nameserver while there is time left.
         let mut round = 0;
         loop {
-            let unanswered = self.round(queries, &pending, &targets, &mut results);
+            let unanswered =
+                self.round(queries, &pending, &targets, &mut results, deadline, cancel);
             round += 1;
-            if self.override_server.is_some() {
+            if self.override_server.is_some() || Instant::now() >= deadline || cancel() {
                 break;
             }
             pending = unanswered
@@ -100,14 +112,16 @@ impl Resolver {
         }
     }
 
-    /// Send the pending queries and wait for their answers. Returns the
-    /// indices that got no response at all.
+    /// Send the pending queries and wait for their answers (2 s at most,
+    /// never past `deadline`). Returns the indices with no response at all.
     fn round(
         &self,
         queries: &[Query],
         pending: &[usize],
         targets: &[SocketAddr],
         results: &mut [Vec<String>],
+        deadline: Instant,
+        cancel: &(dyn Fn() -> bool + Sync),
     ) -> Vec<usize> {
         let sock4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
         let sock6 = if pending.iter().any(|&i| targets[i].is_ipv6()) {
@@ -142,26 +156,22 @@ impl Resolver {
             .copied()
             .filter(|i| !wires.contains_key(i))
             .collect();
-        let deadline = Instant::now() + TIMEOUT;
+        let round_end = (Instant::now() + TIMEOUT).min(deadline);
         let mut truncated: Vec<usize> = Vec::new();
         let mut buf = [0u8; 4096];
         let socks: Vec<&UdpSocket> = [sock4.as_ref(), sock6.as_ref()]
             .into_iter()
             .flatten()
             .collect();
-        while !inflight.is_empty() {
+        while !inflight.is_empty() && !cancel() {
             let now = Instant::now();
-            if now >= deadline {
+            if now >= round_end {
                 break;
             }
-            // Poll both sockets with short slices of the remaining time
-            let slice = (deadline - now).min(Duration::from_millis(if socks.len() > 1 {
-                50
-            } else {
-                2000
-            }));
+            // Short slices: both sockets get polled and cancel is noticed
+            let slice = (round_end - now).min(POLL).max(Duration::from_millis(1));
             for s in &socks {
-                let _ = s.set_read_timeout(Some(slice.max(Duration::from_millis(1))));
+                let _ = s.set_read_timeout(Some(slice));
                 let Ok((n, from)) = s.recv_from(&mut buf) else {
                     continue;
                 };
@@ -193,10 +203,38 @@ impl Resolver {
             }
         }
         no_answer.extend(inflight.values().copied());
-        for i in truncated {
-            let q = &queries[i];
-            if let Some(a) = tcp_query(targets[i], &wires[&i], &q.name, q.qtype) {
-                results[i] = a;
+        // TCP retries in parallel (at most TCP_WORKERS at a time), all scoped:
+        // every thread is joined before this returns, by `deadline` at the
+        // latest (TCP gets its own 2 s like dig, within the batch deadline)
+        let tcp_end = (Instant::now() + TIMEOUT).min(deadline);
+        for chunk in truncated.chunks(TCP_WORKERS) {
+            if cancel() || Instant::now() >= tcp_end {
+                break;
+            }
+            let answers: Vec<(usize, Option<Vec<String>>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&i| {
+                        let q = &queries[i];
+                        let wire = &wires[&i];
+                        let target = targets[i];
+                        let h = std::thread::Builder::new()
+                            .stack_size(64 * 1024)
+                            .spawn_scoped(scope, move || {
+                                tcp_query(target, wire, &q.name, q.qtype, tcp_end, cancel)
+                            });
+                        (i, h)
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(i, h)| (i, h.ok().and_then(|h| h.join().ok()).flatten()))
+                    .collect()
+            });
+            for (i, a) in answers {
+                if let Some(a) = a {
+                    results[i] = a;
+                }
             }
         }
         no_answer
@@ -363,17 +401,57 @@ fn decode_response(b: &[u8], id: u16, name: &str, qtype: u16) -> Option<Decoded>
     Some(Decoded::Answers(out))
 }
 
-fn tcp_query(server: SocketAddr, wire: &[u8], name: &str, qtype: u16) -> Option<Vec<String>> {
-    let mut s = TcpStream::connect_timeout(&server, TIMEOUT).ok()?;
-    s.set_read_timeout(Some(TIMEOUT)).ok()?;
-    s.set_write_timeout(Some(TIMEOUT)).ok()?;
+fn remaining(end: Instant) -> Option<Duration> {
+    let left = end.checked_duration_since(Instant::now())?;
+    (!left.is_zero()).then_some(left)
+}
+
+/// Read exactly `buf.len()` bytes by `end`, giving up early on cancel.
+fn read_exact_by(
+    s: &mut TcpStream,
+    buf: &mut [u8],
+    end: Instant,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Option<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        if cancel() {
+            return None;
+        }
+        s.set_read_timeout(Some(remaining(end)?.min(POLL))).ok()?;
+        match s.read(&mut buf[got..]) {
+            Ok(0) => return None,
+            Ok(n) => got += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+fn tcp_query(
+    server: SocketAddr,
+    wire: &[u8],
+    name: &str,
+    qtype: u16,
+    end: Instant,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<String>> {
+    let mut s = TcpStream::connect_timeout(&server, remaining(end)?).ok()?;
+    s.set_write_timeout(Some(remaining(end)?)).ok()?;
     let mut msg = (wire.len() as u16).to_be_bytes().to_vec();
     msg.extend_from_slice(wire);
     s.write_all(&msg).ok()?;
     let mut len = [0u8; 2];
-    s.read_exact(&mut len).ok()?;
+    read_exact_by(&mut s, &mut len, end, cancel)?;
     let mut buf = vec![0u8; usize::from(u16::from_be_bytes(len))];
-    s.read_exact(&mut buf).ok()?;
+    read_exact_by(&mut s, &mut buf, end, cancel)?;
     let id = read_u16(wire, 0)?;
     match decode_response(&buf, id, name, qtype)? {
         Decoded::Answers(a) => Some(a),
@@ -436,6 +514,183 @@ mod tests {
             decode_response(&r, 7, "other.test", TYPE_AAAA).is_none(),
             "wrong question"
         );
+    }
+
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Response to a query: header + question copied, QR set, optional TC
+    /// and an A record pointing to the question.
+    fn reply(q: &[u8], tc: bool, a: Option<[u8; 4]>) -> Vec<u8> {
+        let qend = 12 + {
+            let mut at = 12;
+            while q[at] != 0 {
+                at += 1 + q[at] as usize;
+            }
+            at + 1 - 12 + 4
+        };
+        let mut r = q[..qend].to_vec();
+        r[2] = 0x81 | if tc { 0x02 } else { 0 };
+        r[3] = 0x80;
+        r[7] = u8::from(a.is_some());
+        r[11] = 0;
+        if let Some(ip) = a {
+            r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            r.extend_from_slice(&ip);
+        }
+        r
+    }
+
+    #[derive(Clone, Copy)]
+    enum Udp {
+        Silent,
+        Truncate,
+    }
+    #[derive(Clone, Copy)]
+    enum Tcp {
+        Answer,
+        Hang,
+    }
+
+    /// A DNS server on 127.0.0.1 (same port for UDP and TCP) until `stop`.
+    fn server(udp: Udp, tcp: Tcp, stop: Arc<AtomicBool>) -> SocketAddr {
+        let u = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = u.local_addr().unwrap();
+        let t = TcpListener::bind(addr).unwrap();
+        t.set_nonblocking(true).unwrap();
+        u.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let s1 = stop.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while !s1.load(Ordering::SeqCst) {
+                if let Ok((n, from)) = u.recv_from(&mut buf) {
+                    if let Udp::Truncate = udp {
+                        let _ = u.send_to(&reply(&buf[..n], true, None), from);
+                    }
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                match t.accept() {
+                    Ok((mut c, _)) => {
+                        c.set_nonblocking(false).unwrap();
+                        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        let mut len = [0u8; 2];
+                        if c.read_exact(&mut len).is_err() {
+                            continue;
+                        }
+                        let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+                        if c.read_exact(&mut q).is_err() {
+                            continue;
+                        }
+                        match tcp {
+                            Tcp::Answer => {
+                                let r = reply(&q, false, Some([104, 16, 1, 2]));
+                                let mut m = (r.len() as u16).to_be_bytes().to_vec();
+                                m.extend_from_slice(&r);
+                                let _ = c.write_all(&m);
+                            }
+                            // Accept and never answer
+                            Tcp::Hang => held.push(c),
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        addr
+    }
+
+    fn queries(n: usize) -> Vec<Query> {
+        (0..n)
+            .map(|i| Query {
+                server: Server::System,
+                name: format!("h{i}.example.test"),
+                qtype: TYPE_A,
+                ecs: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn silent_server_ends_at_the_deadline() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let addr = server(Udp::Silent, Tcp::Hang, stop.clone());
+        let r = Resolver::new(Some(addr));
+        let t = Instant::now();
+        let out = r.resolve(
+            &queries(5),
+            Instant::now() + Duration::from_millis(400),
+            &|| false,
+        );
+        let took = t.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        assert!(out.iter().all(Vec::is_empty));
+        assert!(
+            took >= Duration::from_millis(350) && took < Duration::from_millis(900),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn cancel_stops_a_batch_within_a_poll() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let addr = server(Udp::Silent, Tcp::Hang, stop.clone());
+        let r = Resolver::new(Some(addr));
+        let flag = Arc::new(AtomicBool::new(false));
+        let f2 = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            f2.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        let _ = r.resolve(
+            &queries(3),
+            Instant::now() + Duration::from_secs(10),
+            &|| flag.load(Ordering::SeqCst),
+        );
+        let took = t.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        assert!(took < Duration::from_millis(600), "{took:?}");
+    }
+
+    #[test]
+    fn truncated_answers_are_retried_over_tcp() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let addr = server(Udp::Truncate, Tcp::Answer, stop.clone());
+        let r = Resolver::new(Some(addr));
+        let out = r.resolve(
+            &queries(6),
+            Instant::now() + Duration::from_secs(5),
+            &|| false,
+        );
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            out.iter().all(|a| a == &["104.16.1.2".to_string()]),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn hanging_tcp_fallback_is_bounded_and_parallel() {
+        // 10 truncated answers whose TCP retry never answers: serially that
+        // was 10 x 2 s; now all of them end by the batch deadline
+        let stop = Arc::new(AtomicBool::new(false));
+        let addr = server(Udp::Truncate, Tcp::Hang, stop.clone());
+        let r = Resolver::new(Some(addr));
+        let t = Instant::now();
+        let out = r.resolve(
+            &queries(10),
+            Instant::now() + Duration::from_millis(800),
+            &|| false,
+        );
+        let took = t.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        assert!(out.iter().all(Vec::is_empty));
+        assert!(took < Duration::from_millis(1500), "{took:?}");
     }
 
     #[test]
