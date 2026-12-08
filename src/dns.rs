@@ -1,16 +1,20 @@
 //! Minimal DNS stub resolver replacing `dig +short +time=2 +tries=1`.
 //!
-//! All queries of a batch go out at once over one UDP socket per address
-//! family and the answers are collected until a single 2 s deadline, so a
-//! domain's 18 lookups cost one round trip instead of 18 processes. Each
-//! query carries EDNS(0) (UDP size 1232, like dig) and, when asked, an EDNS
-//! Client Subnet option (`dig +subnet=a.b.c.d/nn`). A truncated answer is
-//! retried over TCP. Only A/AAAA records of the answer section are returned:
-//! the CNAME lines `dig +short` also printed were dropped by
-//! `is_cloudflare_ip` anyway.
+//! Each query goes out on its own UDP socket (its own source port, as every
+//! `dig` process had: anycast resolvers such as 8.8.8.8 spread flows over
+//! backends by 5-tuple, and one shared socket pins every query to a single
+//! backend and its cached answer). Queries to one server are paced: at most
+//! PER_SERVER in flight, the next one leaves when an answer arrives. Each
+//! query waits 2 s for its answer; one that gets none is sent once more
+//! (system queries move on to the next nameserver), which can only add
+//! answers that a lost datagram would have hidden. Everything ends by the
+//! batch deadline.
 //!
-//! The "system" resolver is the first nameserver of /etc/resolv.conf (dig's
-//! default); if it does not answer, the next ones are tried in turn.
+//! Queries carry EDNS(0) (UDP size 1232) and, when asked, an EDNS Client
+//! Subnet option byte-identical to `dig +subnet=a.b.c.d/nn`. A truncated
+//! answer is retried over TCP. Only A/AAAA records of the answer section are
+//! returned: the CNAME lines `dig +short` also printed were dropped by
+//! `is_cloudflare_ip` anyway.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -23,6 +27,10 @@ pub const TYPE_AAAA: u16 = 28;
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// How often cancellation is checked while waiting.
 const POLL: Duration = Duration::from_millis(100);
+/// Queries in flight per server at once (dig ran them one by one).
+const PER_SERVER: usize = 8;
+/// UDP attempts per query: dig's single try plus one resend on silence.
+const RETRY_ROUNDS: usize = 2;
 /// Truncated answers retried over TCP at the same time.
 const TCP_WORKERS: usize = 4;
 
@@ -78,19 +86,28 @@ impl Resolver {
         let mut pending: Vec<usize> = (0..queries.len()).collect();
         let mut targets: Vec<SocketAddr> =
             queries.iter().map(|q| self.target(q.server, 0)).collect();
-        // Round 0 to every server; then system queries that got no answer
-        // move on to the next nameserver while there is time left.
+        // Round 0 to every server; a query that got no response at all is
+        // sent once more (system queries to the next nameserver, while there
+        // are more) as long as there is time left.
         let mut round = 0;
         loop {
             let unanswered =
                 self.round(queries, &pending, &targets, &mut results, deadline, cancel);
             round += 1;
-            if self.override_server.is_some() || Instant::now() >= deadline || cancel() {
+            if Instant::now() >= deadline || cancel() {
                 break;
             }
+            let system_rounds = if self.override_server.is_some() {
+                RETRY_ROUNDS
+            } else {
+                self.system.len().max(RETRY_ROUNDS)
+            };
             pending = unanswered
                 .into_iter()
-                .filter(|&i| queries[i].server == Server::System && round < self.system.len())
+                .filter(|&i| match queries[i].server {
+                    Server::System => round < system_rounds,
+                    Server::Ip(_) => round < RETRY_ROUNDS,
+                })
                 .collect();
             if pending.is_empty() {
                 break;
@@ -112,8 +129,9 @@ impl Resolver {
         }
     }
 
-    /// Send the pending queries and wait for their answers (2 s at most,
-    /// never past `deadline`). Returns the indices with no response at all.
+    /// Send the pending queries (each on its own socket, at most PER_SERVER
+    /// in flight per server) and wait up to 2 s for each answer, never past
+    /// `deadline`. Returns the indices with no response at all.
     fn round(
         &self,
         queries: &[Query],
@@ -123,86 +141,153 @@ impl Resolver {
         deadline: Instant,
         cancel: &(dyn Fn() -> bool + Sync),
     ) -> Vec<usize> {
-        let sock4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
-        let sock6 = if pending.iter().any(|&i| targets[i].is_ipv6()) {
-            UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()
-        } else {
-            None
-        };
+        struct Flight {
+            i: usize,
+            id: u16,
+            sock: UdpSocket,
+            until: Instant,
+        }
         let base = id_seed();
-        // id -> query index
-        let mut inflight: HashMap<u16, usize> = HashMap::new();
         let mut wires: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut no_answer: Vec<usize> = Vec::new();
+        // Per-server queues, in query order
+        let mut queues: Vec<(SocketAddr, std::collections::VecDeque<usize>)> = Vec::new();
         for (n, &i) in pending.iter().enumerate() {
             let q = &queries[i];
-            let id = base.wrapping_add(n as u16);
-            let Some(wire) = encode_query(id, &q.name, q.qtype, q.ecs) else {
-                continue;
-            };
-            let sock = if targets[i].is_ipv6() {
-                sock6.as_ref()
-            } else {
-                sock4.as_ref()
-            };
-            if let Some(s) = sock {
-                if s.send_to(&wire, targets[i]).is_ok() {
-                    inflight.insert(id, i);
-                    wires.insert(i, wire);
+            match encode_query(base.wrapping_add(n as u16), &q.name, q.qtype, q.ecs) {
+                Some(w) => {
+                    wires.insert(i, w);
+                    match queues.iter_mut().find(|(t, _)| *t == targets[i]) {
+                        Some((_, qu)) => qu.push_back(i),
+                        None => queues.push((targets[i], std::collections::VecDeque::from([i]))),
+                    }
                 }
+                None => no_answer.push(i),
             }
         }
-        let mut no_answer: Vec<usize> = pending
-            .iter()
-            .copied()
-            .filter(|i| !wires.contains_key(i))
-            .collect();
-        let round_end = (Instant::now() + TIMEOUT).min(deadline);
+        let mut flights: Vec<Flight> = Vec::new();
         let mut truncated: Vec<usize> = Vec::new();
+        let launch = |i: usize, flights: &mut Vec<Flight>, no_answer: &mut Vec<usize>| {
+            let target = targets[i];
+            let bind: SocketAddr = if target.is_ipv6() {
+                (Ipv6Addr::UNSPECIFIED, 0).into()
+            } else {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            };
+            let wire = &wires[&i];
+            let sent = UdpSocket::bind(bind).ok().and_then(|s| {
+                s.set_nonblocking(true).ok()?;
+                s.send_to(wire, target).ok()?;
+                Some(s)
+            });
+            match sent {
+                Some(sock) => flights.push(Flight {
+                    i,
+                    id: u16::from_be_bytes([wire[0], wire[1]]),
+                    sock,
+                    until: (Instant::now() + TIMEOUT).min(deadline),
+                }),
+                None => no_answer.push(i),
+            }
+        };
+        // Keep every server's window full (a failed send frees its slot)
+        let top_up = |flights: &mut Vec<Flight>,
+                      queues: &mut Vec<(SocketAddr, std::collections::VecDeque<usize>)>,
+                      no_answer: &mut Vec<usize>| {
+            for (t, qu) in queues.iter_mut() {
+                while flights.iter().filter(|f| targets[f.i] == *t).count() < PER_SERVER {
+                    match qu.pop_front() {
+                        Some(i) => launch(i, flights, no_answer),
+                        None => break,
+                    }
+                }
+            }
+        };
+        top_up(&mut flights, &mut queues, &mut no_answer);
         let mut buf = [0u8; 4096];
-        let socks: Vec<&UdpSocket> = [sock4.as_ref(), sock6.as_ref()]
-            .into_iter()
-            .flatten()
-            .collect();
-        while !inflight.is_empty() && !cancel() {
+        while !flights.is_empty() && !cancel() {
             let now = Instant::now();
-            if now >= round_end {
+            if now >= deadline {
                 break;
             }
-            // Short slices: both sockets get polled and cancel is noticed
-            let slice = (round_end - now).min(POLL).max(Duration::from_millis(1));
-            for s in &socks {
-                let _ = s.set_read_timeout(Some(slice));
-                let Ok((n, from)) = s.recv_from(&mut buf) else {
-                    continue;
-                };
-                let Some(id) = buf.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]])) else {
-                    continue;
-                };
-                let Some(&i) = inflight.get(&id) else {
-                    continue;
-                };
-                if from != targets[i]
-                    && !(from.ip().is_loopback()
-                        && targets[i].ip().is_loopback()
-                        && from.port() == targets[i].port())
-                {
-                    continue;
-                }
-                let q = &queries[i];
-                match decode_response(&buf[..n], id, &q.name, q.qtype) {
-                    Some(Decoded::Answers(a)) => {
-                        results[i] = a;
-                        inflight.remove(&id);
-                    }
-                    Some(Decoded::Truncated) => {
-                        truncated.push(i);
-                        inflight.remove(&id);
-                    }
-                    None => {}
+            // Expired flights: no response
+            let mut done: Vec<usize> = Vec::new();
+            for (k, f) in flights.iter().enumerate() {
+                if now >= f.until {
+                    done.push(k);
                 }
             }
+            for k in done.into_iter().rev() {
+                let f = flights.swap_remove(k);
+                no_answer.push(f.i);
+            }
+            top_up(&mut flights, &mut queues, &mut no_answer);
+            if flights.is_empty() {
+                break;
+            }
+            // Wait for any socket, up to the nearest expiry or POLL
+            let next = flights.iter().map(|f| f.until).min().unwrap_or(now + POLL);
+            let wait = next.saturating_duration_since(now).min(POLL);
+            let mut fds: Vec<libc::pollfd> = flights
+                .iter()
+                .map(|f| libc::pollfd {
+                    fd: std::os::unix::io::AsRawFd::as_raw_fd(&f.sock),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            // SAFETY: fds points to flights.len() valid pollfd structs.
+            let ready = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    fds.len() as libc::nfds_t,
+                    wait.as_millis() as i32,
+                )
+            };
+            if ready > 0 {
+                let mut answered: Vec<usize> = Vec::new();
+                for (k, pfd) in fds.iter().enumerate() {
+                    if pfd.revents == 0 {
+                        continue;
+                    }
+                    let f = &flights[k];
+                    while let Ok((n, from)) = f.sock.recv_from(&mut buf) {
+                        let target = targets[f.i];
+                        if from != target
+                            && !(from.ip().is_loopback()
+                                && target.ip().is_loopback()
+                                && from.port() == target.port())
+                        {
+                            continue;
+                        }
+                        let q = &queries[f.i];
+                        match decode_response(&buf[..n], f.id, &q.name, q.qtype) {
+                            Some(Decoded::Answers(a)) => {
+                                results[f.i] = a;
+                                answered.push(k);
+                                break;
+                            }
+                            Some(Decoded::Truncated) => {
+                                truncated.push(f.i);
+                                answered.push(k);
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                answered.sort_unstable();
+                for k in answered.into_iter().rev() {
+                    flights.swap_remove(k);
+                }
+                top_up(&mut flights, &mut queues, &mut no_answer);
+            }
         }
-        no_answer.extend(inflight.values().copied());
+        // Cancelled: whatever is still in flight or queued got no answer
+        no_answer.extend(flights.iter().map(|f| f.i));
+        for (_, qu) in queues {
+            no_answer.extend(qu);
+        }
         // TCP retries in parallel (at most TCP_WORKERS at a time), all scoped:
         // every thread is joined before this returns, by `deadline` at the
         // latest (TCP gets its own 2 s like dig, within the batch deadline)
@@ -691,6 +776,112 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         assert!(out.iter().all(Vec::is_empty));
         assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    /// Bytes `dig +subnet=...` (BIND 9.10.6) put on the wire, captured with a
+    /// UDP listener: `dig @127.0.0.1 -p PORT +tries=1 +time=1
+    /// +subnet=80.58.0.0/16 example.test A` (and 37.29.0.0/16 ... AAAA).
+    /// Only the UDP size differs between dig versions (4096 in 9.10, 1232 in
+    /// 9.18 as in Alpine), so the test compares the OPT RDATA.
+    #[test]
+    fn ecs_option_is_byte_identical_to_dig() {
+        fn hex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let cases = [
+            ("80.58.0.0", TYPE_A, "d0e201200001000000000001076578616d706c6504746573740000010001000029100000000000000a0008000600011000503a"),
+            ("37.29.0.0", TYPE_AAAA, "4ee701200001000000000001076578616d706c65047465737400001c0001000029100000000000000a0008000600011000251d"),
+        ];
+        for (net, qtype, dig) in cases {
+            let dig = hex(dig);
+            let ours =
+                encode_query(0, "example.test", qtype, Some((net.parse().unwrap(), 16))).unwrap();
+            // Question section identical
+            assert_eq!(&ours[12..ours.len() - 21], &dig[12..dig.len() - 21]);
+            // OPT: same type, flags, RDLEN and RDATA (ECS family 1, /16, scope 0, 2 bytes)
+            let tail = |w: &[u8]| {
+                (
+                    w[w.len() - 21..w.len() - 18].to_vec(),
+                    w[w.len() - 16..].to_vec(),
+                )
+            };
+            assert_eq!(tail(&ours), tail(&dig), "{net}");
+        }
+        // Without +subnet dig sends an empty OPT, and so do we
+        let dig = hex(
+            "93e801200001000000000001076578616d706c65047465737400001c00010000291000000000000000",
+        );
+        let ours = encode_query(0, "example.test", TYPE_AAAA, None).unwrap();
+        assert_eq!(&ours[ours.len() - 6..], &dig[dig.len() - 6..]);
+    }
+
+    /// Server that answers every query from a new source port it records,
+    /// dropping the first datagram of each (id) when `drop_first`.
+    fn recording_server(
+        drop_first: bool,
+        stop: Arc<AtomicBool>,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<SocketAddr>>>) {
+        let u = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = u.local_addr().unwrap();
+        u.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let mut dropped = std::collections::HashSet::new();
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok((n, from)) = u.recv_from(&mut buf) {
+                    s2.lock().unwrap().push(from);
+                    let name = buf[12..n].to_vec();
+                    if drop_first && dropped.insert(name) {
+                        continue;
+                    }
+                    let _ = u.send_to(&reply(&buf[..n], false, Some([104, 16, 1, 2])), from);
+                }
+            }
+        });
+        (addr, seen)
+    }
+
+    #[test]
+    fn every_query_uses_its_own_source_port() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, seen) = recording_server(false, stop.clone());
+        let out = Resolver::new(Some(addr)).resolve(
+            &queries(20),
+            Instant::now() + Duration::from_secs(3),
+            &|| false,
+        );
+        stop.store(true, Ordering::SeqCst);
+        assert!(out.iter().all(|a| a == &["104.16.1.2".to_string()]));
+        let ports: std::collections::HashSet<u16> =
+            seen.lock().unwrap().iter().map(|a| a.port()).collect();
+        assert_eq!(
+            ports.len(),
+            20,
+            "one flow per query, like one dig process per query"
+        );
+    }
+
+    #[test]
+    fn a_lost_datagram_is_sent_again() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, _) = recording_server(true, stop.clone());
+        let t = Instant::now();
+        let out = Resolver::new(Some(addr)).resolve(
+            &queries(4),
+            Instant::now() + Duration::from_secs(6),
+            &|| false,
+        );
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            out.iter().all(|a| a == &["104.16.1.2".to_string()]),
+            "{out:?}"
+        );
+        assert!(t.elapsed() < Duration::from_millis(4500));
     }
 
     #[test]
