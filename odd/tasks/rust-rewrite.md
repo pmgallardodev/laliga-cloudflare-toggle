@@ -291,6 +291,15 @@ any setting occasionally 2.1 s when one datagram is lost (2 s wait before the re
   DNS_QUERY_ROUNDS copies) and `system_queries_move_to_the_next_nameserver`.
 - run-all: 53/0 unit, 149/0 integration, 16/0 loop, parity 66/66.
 
+### Review round 3 (Codex, afc57a3)
+
+DNS_QUERY_ROUNDS repeats were interleaved with the first queries and could starve later domains
+with a slow resolver. Now `Resolver::resolve_rounds` runs a complete rounds=1 pass first and the
+repeats only with the time left, pass-major. Test `repeats_never_starve_a_first_pass` (300 ms
+responder, 3 s budget, 3 domains x 18; RED on the interleaved order, GREEN now) and
+`rounds_send_every_query_again_with_time_left`. run-all: 55/0 unit, 149/0 integration, 16/0 loop,
+parity 66/66. Mac, 8 domains, rounds 3: 0.48-0.63 s.
+
 ## Next step
 
 Owner review of the branch; build the image on a host with Docker, run it once with
