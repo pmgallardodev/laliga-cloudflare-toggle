@@ -21,20 +21,59 @@ if [[ ! -f "${BASH_SRC}/toggle-proxy.sh" ]]; then
 fi
 export BASH_SRC
 
-IMPL=bash KEEP_RUNS="${OUT_DIR}/bash" bash "${ROOT_DIR}/tests/test-integration.sh" "$@" | tail -1
-IMPL=rust KEEP_RUNS="${OUT_DIR}/rust" bash "${ROOT_DIR}/tests/test-integration.sh" "$@" | tail -1
+# Cambios intencionados (odd/tasks/rust-rewrite.md): el caso debe existir en
+# las dos y diferir; cualquier otro caso debe ser identico
+# lock-dead: un lock.d reciente con un PID que aqui no existe se respeta (puede
+# ser de otro contenedor); lock-dead-old: se rompe igual, pero por la edad y no
+# por el PID, asi que cambia el motivo del log
+KNOWN_DIFFS=" lock-dead lock-dead-old "
+
+status=0
+for impl in bash rust; do
+    IMPL="$impl" KEEP_RUNS="${OUT_DIR}/${impl}" bash "${ROOT_DIR}/tests/test-integration.sh" "$@" \
+        > "${OUT_DIR}/${impl}.out" 2>&1
+    rc=$?
+    tail -1 "${OUT_DIR}/${impl}.out"
+    if [[ "$rc" -ne 0 ]]; then
+        echo "FALLA  test-integration.sh con IMPL=${impl} (exit ${rc})"
+        grep '^FAIL' "${OUT_DIR}/${impl}.out" | head -20
+        status=1
+    fi
+done
+
+# Mismo inventario de casos en las dos implementaciones
+list() { (cd "${OUT_DIR}/$1" 2>/dev/null && ls -1 -- *.log 2>/dev/null) | sort; }
+if ! diff <(list bash) <(list rust) > "${OUT_DIR}/inventory.diff"; then
+    echo "FALLA  los casos no coinciden (< solo bash, > solo rust):"
+    sed 's/^/      /' "${OUT_DIR}/inventory.diff"
+    status=1
+fi
+if [[ "$(list bash | wc -l)" -eq 0 ]]; then
+    echo "FALLA  ningun caso registrado"
+    status=1
+fi
 
 cases=0
 differ=0
 for f in "${OUT_DIR}"/bash/*.log; do
+    [[ -e "$f" ]] || continue
     c="$(basename "$f" .log)"
+    [[ -f "${OUT_DIR}/rust/${c}.log" ]] || continue
     cases=$((cases + 1))
-    if ! diff -u "$f" "${OUT_DIR}/rust/${c}.log" > "${OUT_DIR}/${c}.diff"; then
+    if diff -u "$f" "${OUT_DIR}/rust/${c}.log" > "${OUT_DIR}/${c}.diff"; then
+        if [[ "$KNOWN_DIFFS" == *" $c "* ]]; then
+            echo "FALLA  ${c}: se esperaba una diferencia intencionada y son identicos"
+            status=1
+        fi
+    elif [[ "$KNOWN_DIFFS" == *" $c "* ]]; then
+        echo "DIFF esperada  ${c}"
+    else
         differ=$((differ + 1))
+        status=1
         echo "DIFF  ${c}"
         head -40 "${OUT_DIR}/${c}.diff" | sed 's/^/      /'
     fi
 done
 echo
-echo "Paridad: $((cases - differ)) de ${cases} casos identicos"
-[[ "$differ" -eq 0 ]]
+echo "Paridad: $((cases - differ)) de ${cases} casos identicos o con diferencia intencionada"
+exit "$status"
