@@ -260,6 +260,15 @@ the VPS. 8 domains resolve in 0.10-0.18 s from the Mac. run-all: cargo test 48/0
 Pending: re-run the comparison on hermes-vps (`bash benches/dns-compare.sh 10 <domains>` with the
 new binary, or `laliga-toggle resolve -v` inside the container to see which query returns each IP).
 
+### Round 2 on hermes-vps (252e0aa)
+
+Rust was stable but always missed 104.21.48.226, 172.67.188.62 and two IPv6 for radardetrenes.com.
+The team lead found Quad9 answers by query shape (`+noedns` or `+dnssec` give the 188.114.x set,
+dig's default gives the 104.21.x set). Fix: queries now match dig 9.18/9.20 defaults (RD+AD,
+OPT 1232/v0/DO=0, ECS then COOKIE). Test `query_bytes_match_dig_defaults` pins bytes captured
+from dig 9.20.31; RED on the previous encoder, GREEN now. run-all: 48/0 unit, 147/0 integration,
+16/0 loop, parity 65/65. Pending: VPS re-run.
+
 ## Next step
 
 Owner review of the branch; build the image on a host with Docker, run it once with
