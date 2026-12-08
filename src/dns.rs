@@ -54,6 +54,8 @@ pub struct Resolver {
     system: Vec<SocketAddr>,
     /// Test hook: every query goes to this server (TOGGLE_TEST_DNS_SERVER).
     override_server: Option<SocketAddr>,
+    /// Port of the explicit resolvers (53; tests use local servers).
+    explicit_port: u16,
 }
 
 impl Resolver {
@@ -67,6 +69,18 @@ impl Resolver {
         Resolver {
             system,
             override_server,
+            explicit_port: 53,
+        }
+    }
+
+    /// Test constructor: these system nameservers, explicit resolvers on
+    /// `explicit_port`.
+    #[cfg(test)]
+    pub fn with_servers(system: Vec<SocketAddr>, explicit_port: u16) -> Self {
+        Resolver {
+            system,
+            override_server: None,
+            explicit_port,
         }
     }
 
@@ -112,8 +126,12 @@ impl Resolver {
             if pending.is_empty() {
                 break;
             }
+            // A resend keeps its target; only system queries move on to the
+            // next nameserver of resolv.conf
             for &i in &pending {
-                targets[i] = self.target(Server::System, round);
+                if queries[i].server == Server::System {
+                    targets[i] = self.target(Server::System, round);
+                }
             }
         }
         results
@@ -125,7 +143,7 @@ impl Resolver {
         }
         match server {
             Server::System => self.system[round.min(self.system.len() - 1)],
-            Server::Ip(ip) => SocketAddr::new(ip, 53),
+            Server::Ip(ip) => SocketAddr::new(ip, self.explicit_port),
         }
     }
 
@@ -891,6 +909,65 @@ mod tests {
             "{out:?}"
         );
         assert!(t.elapsed() < Duration::from_millis(4500));
+    }
+
+    #[test]
+    fn resends_keep_an_explicit_target() {
+        // A (explicit resolver, e.g. @9.9.9.9) drops the first datagram of
+        // every question; B is the system resolver and must never be asked
+        let stop = Arc::new(AtomicBool::new(false));
+        let (a, seen_a) = recording_server(true, stop.clone());
+        let (b, seen_b) = recording_server(false, stop.clone());
+        let r = Resolver::with_servers(vec![b], a.port());
+        let explicit: Vec<Query> = (0..3)
+            .map(|i| Query {
+                server: Server::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                name: format!("h{i}.example.test"),
+                qtype: TYPE_A,
+                ecs: if i == 0 {
+                    Some(("80.58.0.0".parse().unwrap(), 16))
+                } else {
+                    None
+                },
+            })
+            .collect();
+        // Plus the same questions repeated, as DNS_QUERY_ROUNDS does
+        let mut queries = explicit.clone();
+        queries.extend(explicit.iter().cloned());
+        let out = r.resolve(&queries, Instant::now() + Duration::from_secs(6), &|| false);
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            out.iter().all(|x| x == &["104.16.1.2".to_string()]),
+            "{out:?}"
+        );
+        assert!(
+            seen_b.lock().unwrap().is_empty(),
+            "the system resolver got an explicit query"
+        );
+        assert_eq!(
+            seen_a.lock().unwrap().len(),
+            9,
+            "6 first tries, 3 of them dropped and resent to A"
+        );
+    }
+
+    #[test]
+    fn system_queries_move_to_the_next_nameserver() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (b, seen_b) = recording_server(false, stop.clone());
+        let r = Resolver::with_servers(vec![silent.local_addr().unwrap(), b], 53);
+        let out = r.resolve(
+            &queries(2),
+            Instant::now() + Duration::from_secs(6),
+            &|| false,
+        );
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            out.iter().all(|x| x == &["104.16.1.2".to_string()]),
+            "{out:?}"
+        );
+        assert_eq!(seen_b.lock().unwrap().len(), 2);
     }
 
     #[test]
