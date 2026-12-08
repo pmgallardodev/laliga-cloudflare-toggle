@@ -269,6 +269,18 @@ OPT 1232/v0/DO=0, ECS then COOKIE). Test `query_bytes_match_dig_defaults` pins b
 from dig 9.20.31; RED on the previous encoder, GREEN now. run-all: 48/0 unit, 147/0 integration,
 16/0 loop, parity 65/65. Pending: VPS re-run.
 
+### Round 3: wider candidate coverage (owner-approved, beyond Bash)
+
+VPS re-run with 3535144 reached parity (decisions and non-IP log lines identical; candidate sets
+vary run to run in both versions, mean 9.00 Bash vs 9.02 Rust IPs per domain). Owner approved
+`DNS_QUERY_ROUNDS` (1-5, default 3, 1 = Bash): every query is sent N times on independent sockets
+and the answers united. Tests first: unit `dns_query_rounds_setting` and
+`each_query_is_repeated_and_answers_are_united` (RED: did not compile), IT `dns-query-rounds`
+(27 apex A queries with 3, WARN and 3 with 9; listed as an intentional parity difference; the
+harness runs Rust with 1). run-all: 50/0 unit, 149/0 integration, 16/0 loop, parity 66/66.
+Mac, 8 domains, DRY_RUN `once`: rounds 1 0.18-0.23 s, rounds 3 0.45-0.57 s, rounds 5 0.67 s;
+any setting occasionally 2.1 s when one datagram is lost (2 s wait before the resend).
+
 ## Next step
 
 Owner review of the branch; build the image on a host with Docker, run it once with
