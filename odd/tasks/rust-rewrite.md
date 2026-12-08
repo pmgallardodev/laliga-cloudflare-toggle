@@ -215,6 +215,22 @@ bash, curl, jq and bind-tools (not measured here).
   is UTC, the same as the Alpine image without tzdata.
 - **Memory on Linux** not measured; the target (< 5 MB idle) is inferred from the macOS footprint.
 
+## Review round 1 (Codex gpt-6.2-sol on 3044833..b32540f, 2026-12-08)
+
+| ID | Finding | Fix | Tests (RED -> GREEN) |
+|---|---|---|---|
+| F1 | `.env` `DRY_RUN=${DRY_RUN:-true}` read as empty, so live mode | `94b9ccd` sanitize first, then `5748e36`: Bash default forms implemented (checked against bash), any other syntax or a DRY_RUN other than true/false logs ERROR and exits 1 | IT `dry-run-dotenv-default` RED 0/2 -> GREEN 2/2; unit `default_expansions_follow_bash`, `unsupported_syntax_is_an_error` |
+| F2 | lock broken across containers (foreign PID looks dead) | `8f3648d`: flock on `state/toggle-proxy.lock` + Bash lock.d still taken (old Bash containers wait) and honoured until 30 min unless it carries our owner marker | IT `lock-dead` RED -> GREEN (intentional diff from Bash), new `lock-two-processes` (one PATCH), `lock-dead-old`; unit `flock_excludes_a_second_holder`, `lock_dir_left_by_us_is_stale_but_a_bash_one_is_honoured` |
+| F3 | serial TCP fallback without a batch deadline; prefetch detached on feed failure | `07ec8cc`: one 6 s deadline per batch, cancel polled every 100 ms, TCP retries 4 at a time in scoped threads, prefetch cancelled and joined on drop | unit: silent server, cancel, TCP fallback answers, 10 hanging TCP retries end by the deadline. RED not runnable (the old API had no deadline; by construction 10 x 2 s serial) |
+| F4 | parity ignored runner exit codes and missing cases | `00e8f6d`: exit codes, identical case inventory, documented expected diffs must differ | first run caught a stale release binary (exit 1) |
+| F5 | no tests beyond the mock | `e36ab7e` + F3 DNS tests | 4 HTTP/HTTPS tests |
+| F6 | raw external data in log lines | `94b9ccd`: control characters escaped, fields capped (300), lines capped (2000) | unit `sanitize_*`, `log_line_is_one_line`; parity unchanged |
+| F7 | scratch image not smoke-tested | `9ead733`: explicit crt-static and `RUN ["/app/laliga-toggle","--version"]` in the scratch stage (fails on a dynamic binary); commands in README | zigbuild x86_64 musl: statically linked, 1,941,840 bytes; MSRV 1.85 build ok |
+
+Intentional changes added: `lock-dead` (fresh Bash lock with a PID unknown here is respected) and
+`lock-dead-old` (same break, reason "tiene mas de 30 minutos" instead of "PID N ya no existe");
+DRY_RUN other than true/false and unsupported `.env` syntax refuse to run (Bash went live).
+
 ## Next step
 
 Owner review of the branch; build the image on a host with Docker, run it once with
