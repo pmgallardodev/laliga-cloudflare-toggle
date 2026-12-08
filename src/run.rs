@@ -57,7 +57,21 @@ type Step<T = ()> = Result<T, Exit>;
 
 /// Run one check. Returns the process exit code (0, 1, or 143 on a signal).
 pub fn run_once(app_dir: &Path) -> i32 {
-    let env = Env::with_dotenv(app_dir);
+    let env = match Env::with_dotenv(app_dir) {
+        Ok(env) => env,
+        Err(e) => {
+            // Never guess a value (DRY_RUN above all) from a file we cannot
+            // read like Bash would: refuse to run
+            let penv = Env::process();
+            let log_file = penv.path_or("LOG_FILE", app_dir.join("logs/toggle-proxy.log"));
+            let _ = std::fs::create_dir_all(parent(&log_file));
+            Logger::new(log_file).error(&format!(
+                "No se pudo interpretar {}: {e}. Abortando sin cambios.",
+                app_dir.join(".env").display()
+            ));
+            return 1;
+        }
+    };
     let log_file = env.path_or("LOG_FILE", app_dir.join("logs/toggle-proxy.log"));
     let state_file = env.path_or("STATE_FILE", app_dir.join("state/proxy_disabled.json"));
     for dir in [parent(&log_file), parent(&state_file)] {
@@ -188,6 +202,7 @@ struct Run {
     paths: Paths,
     http: Http,
     dry_run: bool,
+    dry_run_raw: String,
     tg_token: String,
     tg_chat: String,
     tg_base: String,
@@ -234,6 +249,7 @@ impl Run {
             paths,
             http: Http::new(),
             dry_run: env.get_or("DRY_RUN", "false") == "true",
+            dry_run_raw: env.get_or("DRY_RUN", "false").to_string(),
             tg_token: env.get("TELEGRAM_BOT_TOKEN").to_string(),
             tg_chat: env.get("TELEGRAM_CHAT_ID").to_string(),
             tg_base: env
@@ -1280,6 +1296,15 @@ impl Run {
     // --- Main flow ------------------------------------------------------
 
     fn body(&mut self) -> Step {
+        // Bash treated anything but "true" as live mode; a typo or an
+        // unexpanded "${DRY_RUN:-true}" must not touch Cloudflare
+        if self.dry_run_raw != "true" && self.dry_run_raw != "false" {
+            self.log.error(&format!(
+                "DRY_RUN='{}' no es true ni false. Abortando sin cambios.",
+                sanitize(&self.dry_run_raw, MAX_FIELD)
+            ));
+            return Err(Exit(1));
+        }
         if self.dry_run {
             self.log
                 .info("*** MODO DRY_RUN: solo deteccion, no se tocara Cloudflare ***");

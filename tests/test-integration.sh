@@ -841,6 +841,16 @@ t_log_rotation() {
 
 # --- DRY_RUN nunca escribe ni hace PATCH ---------------------------------------------
 
+t_dry_run_dotenv_default_expansion() {
+    setup dry-run-dotenv-default
+    printf '%s\n' 'DRY_RUN=${DRY_RUN:-true}' > "${APP}/.env"
+    feed 104.21.13.229:ISP
+    run_app DRY_RUN=
+    ok "DRY_RUN=\${DRY_RUN:-true} en .env sin DRY_RUN: modo prueba" '[[ $(grep -c "^PATCH " "${HDATA}/calls.log") == 0 ]] && out_has "MODO DRY_RUN"'
+    run_app DRY_RUN=false
+    ok "DRY_RUN=\${DRY_RUN:-true} en .env con DRY_RUN=false: actua" '[[ $(patches r1) == 1 ]]'
+}
+
 t_dry_run_never_writes() {
     setup dry-run-never-writes
     feed 104.21.13.229:ISP

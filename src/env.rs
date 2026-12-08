@@ -4,9 +4,14 @@
 //! the process environment, and the file is read again on every run. This
 //! parser covers the subset of shell syntax a dotenv file uses: comments,
 //! blank lines, an optional `export`, `KEY=value` with single quotes (literal),
-//! double quotes (backslash escapes, `$VAR`/`${VAR}`) and unquoted words
-//! (backslash escapes, `$VAR`/`${VAR}`), including quoted values that span
-//! lines. Anything else on a line is ignored instead of being executed.
+//! double quotes and unquoted words (backslash escapes, `$VAR`, `${VAR}` and
+//! the default forms `${VAR:-w}`, `${VAR-w}`, `${VAR:=w}`, `${VAR=w}`,
+//! `${VAR:+w}`, `${VAR+w}` with Bash's unset/empty semantics), including
+//! quoted values that span lines.
+//!
+//! Anything else (a command, `$(...)`, backticks, `$((...))`, other `${...}`
+//! operators, an unterminated quote, text after the value) is an error: the
+//! run refuses to start instead of guessing a value such as DRY_RUN.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,14 +31,15 @@ impl Env {
         }
     }
 
-    /// Process environment plus `.env` from `dir` (if present).
-    pub fn with_dotenv(dir: &Path) -> Self {
+    /// Process environment plus `.env` from `dir` (if present). Err with a
+    /// description when the file uses syntax this parser does not support.
+    pub fn with_dotenv(dir: &Path) -> Result<Self, String> {
         let mut env = Env::process();
         let file = dir.join(".env");
         if let Ok(text) = std::fs::read_to_string(&file) {
-            env.apply_dotenv(&text);
+            env.apply_dotenv(&text)?;
         }
-        env
+        Ok(env)
     }
 
     #[cfg(test)]
@@ -66,52 +72,59 @@ impl Env {
         }
     }
 
-    pub fn apply_dotenv(&mut self, text: &str) {
-        let chars: Vec<char> = text.chars().collect();
+    pub fn apply_dotenv(&mut self, text: &str) -> Result<(), String> {
+        let c: Vec<char> = text.chars().collect();
         let mut i = 0;
-        while i < chars.len() {
-            // Start of a logical line: skip blanks
-            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
-                i += 1;
-            }
-            if i >= chars.len() {
+        let mut line = 1;
+        while i < c.len() {
+            skip_blanks(&c, &mut i);
+            if i >= c.len() {
                 break;
             }
-            if chars[i] == '\n' {
+            if c[i] == '\n' {
                 i += 1;
+                line += 1;
                 continue;
             }
-            if chars[i] == '#' {
-                skip_line(&chars, &mut i);
+            if c[i] == '#' {
+                skip_line(&c, &mut i);
+                line += 1;
                 continue;
             }
-            let mut name = read_name(&chars, &mut i);
-            if name == "export" && i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
-                while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
-                    i += 1;
-                }
-                name = read_name(&chars, &mut i);
+            let mut name = read_name(&c, &mut i);
+            if name == "export" && i < c.len() && (c[i] == ' ' || c[i] == '\t') {
+                skip_blanks(&c, &mut i);
+                name = read_name(&c, &mut i);
             }
-            if name.is_empty() || i >= chars.len() || chars[i] != '=' {
-                skip_line(&chars, &mut i);
-                continue;
+            if name.is_empty() || i >= c.len() || c[i] != '=' {
+                return Err(format!("linea {line}: no es una asignacion VAR=valor"));
             }
             i += 1;
-            match self.read_value(&chars, &mut i) {
-                Some(value) => {
-                    self.vars.insert(name, value);
-                }
-                None => break, // unterminated quote: bash would fail to source the rest
+            let start = i;
+            let value = self
+                .read_value(&c, &mut i)
+                .map_err(|e| format!("linea {line}: {e}"))?;
+            line += c[start..i].iter().filter(|&&ch| ch == '\n').count();
+            // Only blanks and a comment may follow the value
+            skip_blanks(&c, &mut i);
+            if i < c.len() && c[i] != '\n' && c[i] != '#' {
+                return Err(format!("linea {line}: texto despues del valor de {name}"));
             }
-            skip_line(&chars, &mut i);
+            self.vars.insert(name, value);
+            skip_line(&c, &mut i);
+            line += 1;
         }
+        Ok(())
     }
 
-    fn read_value(&self, c: &[char], i: &mut usize) -> Option<String> {
+    fn read_value(&mut self, c: &[char], i: &mut usize) -> Result<String, String> {
         let mut out = String::new();
         while *i < c.len() {
             match c[*i] {
-                ' ' | '\t' | '\n' | ';' => break,
+                ' ' | '\t' | '\n' => break,
+                ';' | '&' | '|' | '<' | '>' | '(' | ')' | '`' => {
+                    return Err(format!("caracter '{}' no admitido", c[*i]))
+                }
                 '\'' => {
                     *i += 1;
                     let start = *i;
@@ -119,7 +132,7 @@ impl Env {
                         *i += 1;
                     }
                     if *i >= c.len() {
-                        return None;
+                        return Err("comilla simple sin cerrar".into());
                     }
                     out.extend(&c[start..*i]);
                     *i += 1;
@@ -128,7 +141,7 @@ impl Env {
                     *i += 1;
                     loop {
                         if *i >= c.len() {
-                            return None;
+                            return Err("comilla doble sin cerrar".into());
                         }
                         match c[*i] {
                             '"' => {
@@ -143,7 +156,8 @@ impl Env {
                                 }
                                 *i += 2;
                             }
-                            '$' => self.expand(c, i, &mut out),
+                            '`' => return Err("comillas invertidas no admitidas".into()),
+                            '$' => self.expand(c, i, &mut out)?,
                             ch => {
                                 out.push(ch);
                                 *i += 1;
@@ -157,47 +171,146 @@ impl Env {
                     }
                     *i += 2;
                 }
-                '$' => self.expand(c, i, &mut out),
+                '$' => self.expand(c, i, &mut out)?,
                 ch => {
                     out.push(ch);
                     *i += 1;
                 }
             }
         }
-        Some(out)
+        Ok(out)
     }
 
-    /// `$NAME` or `${NAME}` at c[*i] == '$'.
-    fn expand(&self, c: &[char], i: &mut usize, out: &mut String) {
-        let mut j = *i + 1;
+    /// Expansion at c[*i] == '$': `$NAME`, `${NAME}` and the default forms.
+    fn expand(&mut self, c: &[char], i: &mut usize, out: &mut String) -> Result<(), String> {
+        let j = *i + 1;
+        if j < c.len() && c[j] == '(' {
+            return Err("sustitucion $(...) no admitida".into());
+        }
         if j < c.len() && c[j] == '{' {
-            let start = j + 1;
-            let mut k = start;
-            while k < c.len() && c[k] != '}' {
+            let mut k = j + 1;
+            let name_start = k;
+            while k < c.len() && (c[k].is_ascii_alphanumeric() || c[k] == '_') {
                 k += 1;
             }
-            if k < c.len() {
-                let name: String = c[start..k].iter().collect();
-                out.push_str(self.get(&name));
-                *i = k + 1;
-                return;
+            let name: String = c[name_start..k].iter().collect();
+            if name.is_empty() || name.starts_with(|ch: char| ch.is_ascii_digit()) {
+                return Err("expansion ${...} no admitida".into());
             }
+            // Operator, then the word up to the matching '}'
+            let (colon, op) = match (c.get(k), c.get(k + 1)) {
+                (Some('}'), _) => (false, None),
+                (Some(':'), Some(o @ ('-' | '=' | '+'))) => (true, Some(*o)),
+                (Some(o @ ('-' | '=' | '+')), _) => (false, Some(*o)),
+                _ => return Err(format!("expansion ${{{name}...}} no admitida")),
+            };
+            let word_start = match op {
+                None => k,
+                Some(_) => k + if colon { 2 } else { 1 },
+            };
+            let mut depth = 0;
+            let mut end = word_start;
+            loop {
+                match c.get(end) {
+                    None => return Err("${ sin cerrar".into()),
+                    Some('{') => depth += 1,
+                    Some('}') if depth == 0 => break,
+                    Some('}') => depth -= 1,
+                    _ => {}
+                }
+                end += 1;
+            }
+            let word_chars: Vec<char> = c[word_start..end].to_vec();
+            let current = self.vars.get(&name).cloned();
+            // ":" tests unset or empty; without it, only unset
+            let missing = match &current {
+                None => true,
+                Some(v) => colon && v.is_empty(),
+            };
+            match op {
+                None => out.push_str(current.as_deref().unwrap_or("")),
+                Some('-') | Some('=') => {
+                    if missing {
+                        let mut wi = 0;
+                        let w = self.read_word(&word_chars, &mut wi)?;
+                        if op == Some('=') {
+                            self.vars.insert(name.clone(), w.clone());
+                        }
+                        out.push_str(&w);
+                    } else {
+                        out.push_str(current.as_deref().unwrap_or(""));
+                    }
+                }
+                _ => {
+                    if !missing {
+                        let mut wi = 0;
+                        out.push_str(&self.read_word(&word_chars, &mut wi)?);
+                    }
+                }
+            }
+            *i = end + 1;
+            return Ok(());
+        }
+        let start = j;
+        let mut k = j;
+        while k < c.len() && (c[k].is_ascii_alphanumeric() || c[k] == '_') {
+            if k == start && c[k].is_ascii_digit() {
+                break;
+            }
+            k += 1;
+        }
+        if k > start {
+            let name: String = c[start..k].iter().collect();
+            out.push_str(self.get(&name));
+            *i = k;
         } else {
-            let start = j;
-            while j < c.len()
-                && (c[j].is_ascii_alphanumeric() || c[j] == '_')
-                && !(j == start && c[j].is_ascii_digit())
-            {
-                j += 1;
-            }
-            if j > start {
-                let name: String = c[start..j].iter().collect();
-                out.push_str(self.get(&name));
-                *i = j;
-                return;
+            out.push('$');
+            *i += 1;
+        }
+        Ok(())
+    }
+
+    /// The word of `${VAR:-word}`: quotes and expansions, blanks kept.
+    fn read_word(&mut self, c: &[char], i: &mut usize) -> Result<String, String> {
+        let mut out = String::new();
+        while *i < c.len() {
+            match c[*i] {
+                '\'' | '"' => {
+                    let q = c[*i];
+                    *i += 1;
+                    while *i < c.len() && c[*i] != q {
+                        if q == '"' && c[*i] == '$' {
+                            self.expand(c, i, &mut out)?;
+                            continue;
+                        }
+                        out.push(c[*i]);
+                        *i += 1;
+                    }
+                    if *i >= c.len() {
+                        return Err("comilla sin cerrar".into());
+                    }
+                    *i += 1;
+                }
+                '`' => return Err("comillas invertidas no admitidas".into()),
+                '$' => self.expand(c, i, &mut out)?,
+                '\\' => {
+                    if let Some(&n) = c.get(*i + 1) {
+                        out.push(n);
+                    }
+                    *i += 2;
+                }
+                ch => {
+                    out.push(ch);
+                    *i += 1;
+                }
             }
         }
-        out.push('$');
+        Ok(out)
+    }
+}
+
+fn skip_blanks(c: &[char], i: &mut usize) {
+    while *i < c.len() && (c[*i] == ' ' || c[*i] == '\t') {
         *i += 1;
     }
 }
@@ -241,7 +354,8 @@ mod tests {
              MULTI=\"line1\n\
              line2\"\n\
              ESC=a\\ b\n",
-        );
+        )
+        .unwrap();
         assert_eq!(env.get("CLOUDFLARE_API_TOKEN"), "tok en");
         assert_eq!(
             env.get("DOMAINS"),
@@ -254,5 +368,49 @@ mod tests {
         assert_eq!(env.get("TELEGRAM_CHAT_ID"), "-100");
         assert_eq!(env.get("MULTI"), "line1\nline2");
         assert_eq!(env.get("ESC"), "a b");
+    }
+
+    fn dry(process: &[(&str, &str)], dotenv: &str) -> String {
+        let mut env = Env::from_pairs(process);
+        env.apply_dotenv(dotenv).unwrap();
+        env.get("DRY_RUN").to_string()
+    }
+
+    #[test]
+    fn default_expansions_follow_bash() {
+        // Values checked against `set -a; source .env; echo "$DRY_RUN"` in bash
+        let f = "DRY_RUN=${DRY_RUN:-true}\n";
+        assert_eq!(dry(&[], f), "true");
+        assert_eq!(dry(&[("DRY_RUN", "")], f), "true");
+        assert_eq!(dry(&[("DRY_RUN", "false")], f), "false");
+        assert_eq!(dry(&[("DRY_RUN", "")], "DRY_RUN=${DRY_RUN-true}\n"), "");
+        assert_eq!(dry(&[], "DRY_RUN=${DRY_RUN-true}\n"), "true");
+        assert_eq!(dry(&[], "DRY_RUN=\"${DRY_RUN:-true}\"\n"), "true");
+        assert_eq!(dry(&[], "DRY_RUN=${X:=true}\nY=$X\n"), "true");
+        assert_eq!(dry(&[("X", "1")], "DRY_RUN=${X:+true}\n"), "true");
+        assert_eq!(dry(&[], "DRY_RUN=${X:+true}\n"), "");
+        assert_eq!(dry(&[], "DRY_RUN=${X:-\"tr\"ue}\n"), "true");
+        assert_eq!(dry(&[("D", "tr")], "DRY_RUN=${X:-${D}ue}\n"), "true");
+    }
+
+    #[test]
+    fn unsupported_syntax_is_an_error() {
+        for bad in [
+            "DRY_RUN=$(echo true)\n",
+            "DRY_RUN=`echo true`\n",
+            "DRY_RUN=${DRY_RUN#x}\n",
+            "DRY_RUN=${#DRY_RUN}\n",
+            "DRY_RUN=${DRY_RUN:?missing}\n",
+            "DRY_RUN=\"open\n",
+            "DRY_RUN='open\n",
+            "DRY_RUN=${DRY_RUN:-true\n",
+            "source other.env\n",
+            "DRY_RUN=true; rm -rf /\n",
+            "DRY_RUN=true other\n",
+            "DRY_RUN=true && x\n",
+        ] {
+            let mut env = Env::from_pairs(&[]);
+            assert!(env.apply_dotenv(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }
