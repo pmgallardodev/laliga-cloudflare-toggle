@@ -24,6 +24,7 @@ pub struct Paths {
     pub clear: PathBuf,
     pub outbox: PathBuf,
     pub lock_dir: PathBuf,
+    pub lock_file: PathBuf,
 }
 
 impl Paths {
@@ -45,6 +46,7 @@ impl Paths {
             clear: PathBuf::from(format!("{base}_clear.json")),
             outbox: PathBuf::from(format!("{base}_outbox.json")),
             lock_dir: dir.join("toggle-proxy.lock.d"),
+            lock_file: dir.join("toggle-proxy.lock"),
             state,
         }
     }

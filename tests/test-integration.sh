@@ -131,6 +131,8 @@ record_run() {
         for f in "$(dirname "$STATE")"/* "${CASE_DIR}"/custom/*; do
             [[ -e "$f" ]] || continue
             [[ "$f" == */toggle-proxy.log* ]] && continue
+            # Lock del kernel de la version Rust (fichero vacio salvo el PID)
+            [[ "$f" == */toggle-proxy.lock ]] && continue
             printf '%s: %s\n' "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
         done
         echo "--- records"
@@ -798,7 +800,58 @@ t_lock_dead_pid_is_stale() {
     echo 999999 > "$(lock_dir)/pid"
     feed 104.21.13.229:ISP
     run_app
-    ok "lock con PID muerto: se rompe" '[[ $(patches r1) == 1 ]]'
+    if [[ "$IMPL" == rust ]]; then
+        # Cambio intencionado: el PID puede ser de otro contenedor que comparte
+        # el volumen de state (otro espacio de PIDs): no se puede dar por muerto
+        ok "lock.d reciente con PID que aqui no existe: se respeta (otro contenedor)" '[[ $RC == 0 && $(api_calls) == 0 ]] && out_has "Otra instancia"'
+    else
+        ok "lock con PID muerto: se rompe" '[[ $(patches r1) == 1 ]]'
+    fi
+}
+
+t_lock_dead_pid_old_is_stale() {
+    setup lock-dead-old
+    mkdir "$(lock_dir)"
+    echo 999999 > "$(lock_dir)/pid"
+    touch -t 202001010000 "$(lock_dir)/pid" "$(lock_dir)"
+    feed 104.21.13.229:ISP
+    run_app
+    ok "lock con PID muerto y mas de 30 min: se rompe" '[[ $(patches r1) == 1 ]] && out_has "huerfano"'
+}
+
+# launch_app <salida> [VAR=valor]...: como run_app, en segundo plano (LAUNCH_PID)
+launch_app() {
+    local out="$1" cmd=() extra=()
+    shift
+    while IFS= read -r line; do cmd+=("$line"); done < <(app_cmd "$APP")
+    while IFS= read -r line; do [[ -n "$line" ]] && extra+=("$line"); done < <(impl_env)
+    env -i PATH="${STUB_BIN}:${PATH}" HOME="${HOME:-/tmp}" TZ="${TZ:-UTC}" HDATA="$HDATA" \
+        DOMAINS="Z:example.test" CLOUDFLARE_API_TOKEN=FAKE TELEGRAM_BOT_TOKEN=FAKE TELEGRAM_CHAT_ID=1 \
+        DRY_RUN=false MIN_CLEAR_MINUTES=15 MAX_DISABLED_HOURS=12 \
+        ${extra[@]+"${extra[@]}"} "$@" "${cmd[@]}" > "$out" 2>&1 &
+    LAUNCH_PID=$!
+}
+
+t_lock_two_processes() {
+    setup lock-two-processes
+    feed 104.21.13.229:ISP
+    echo 2 > "${HDATA}/feed_delay"
+    : > "${HDATA}/calls.log"
+    : > "${HDATA}/telegram.log"
+    local p1 p2 rc1 rc2
+    launch_app "${CASE_DIR}/first.out"
+    p1=$LAUNCH_PID
+    sleep 0.7
+    launch_app "${CASE_DIR}/second.out"
+    p2=$LAUNCH_PID
+    wait "$p2"; rc2=$?
+    wait "$p1"; rc1=$?
+    rm -f "${HDATA}/feed_delay"
+    RC="$rc1 $rc2"
+    OUT="$(cat "${CASE_DIR}/first.out" "${CASE_DIR}/second.out")"
+    record_run
+    ok "dos procesos a la vez: el segundo sale sin tocar nada" '[[ $RC == "0 0" ]] && grep -q "Otra instancia" "${CASE_DIR}/second.out"'
+    ok "dos procesos a la vez: un solo PATCH" '[[ $(patches r1) == 1 ]]'
 }
 
 t_lock_custom_state_dir() {

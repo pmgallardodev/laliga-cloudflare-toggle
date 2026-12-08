@@ -87,7 +87,7 @@ pub fn run_once(app_dir: &Path) -> i32 {
         None => (5_242_880, false),
     };
     let paths = Paths::new(state_file);
-    let Some(_lock) = take_lock_or_exit(&log, &paths.lock_dir) else {
+    let Some(_lock) = take_lock_or_exit(&log, &paths.lock_dir, &paths.lock_file) else {
         return 0;
     };
     log.rotate(log_max);
@@ -115,10 +115,27 @@ fn parent(p: &Path) -> PathBuf {
 }
 
 // --- Lock -------------------------------------------------------------------
+//
+// Two layers, both next to the state file:
+//
+// 1. `toggle-proxy.lock`: a kernel lock (flock) on a file that is never
+//    removed. Released by the kernel when the process dies, and it works
+//    across containers that share the state volume on one host, where PIDs
+//    from another PID namespace mean nothing.
+// 2. `toggle-proxy.lock.d/` (mkdir + pid), the lock of the Bash version, still
+//    taken while holding (1) so that an old Bash container running at the
+//    same time during a rolling deploy waits for us, and honoured when a Bash
+//    run holds it. Its PID may belong to another container, so a lock.d that
+//    is not ours is only considered stale after 30 minutes; one we left
+//    ourselves (marked with an `owner` file) is stale as soon as we hold (1).
 
-/// mkdir lock with our PID inside; removed on drop only if it is still ours.
+const LOCK_OWNER: &str = "laliga-toggle";
+
+/// Both locks; on drop the lock.d is removed if it is still ours and the
+/// flock is released when the file closes.
 pub struct LockGuard {
     dir: PathBuf,
+    _file: std::fs::File,
 }
 
 impl Drop for LockGuard {
@@ -130,35 +147,71 @@ impl Drop for LockGuard {
     }
 }
 
-fn take_lock(dir: &Path) -> Option<LockGuard> {
-    std::fs::create_dir(dir).ok()?;
-    std::fs::write(dir.join("pid"), format!("{}\n", std::process::id())).ok()?;
-    Some(LockGuard {
-        dir: dir.to_path_buf(),
-    })
-}
-
-fn pid_alive(pid: &str) -> bool {
-    // `kill -0 <pid>` succeeds only when the signal could be sent
-    match pid.parse::<i32>() {
-        Ok(p) => unsafe { libc::kill(p, 0) == 0 },
-        Err(_) => false,
+/// Exclusive non-blocking flock on `file`; the open File holds it. Err when
+/// another process holds it (or the file cannot be opened at all).
+fn flock_file(path: &Path) -> Result<std::fs::File, ()> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path);
+    let f = f.map_err(|_| ())?;
+    // SAFETY: flock on a valid descriptor owned by `f`.
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(f)
+    } else {
+        Err(())
     }
 }
 
-fn take_lock_or_exit(log: &Logger, dir: &Path) -> Option<LockGuard> {
-    if let Some(g) = take_lock(dir) {
-        return Some(g);
+fn take_lock_dir(dir: &Path) -> bool {
+    if std::fs::create_dir(dir).is_err() {
+        return false;
     }
-    let raw = std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
-    let lock_pid = raw.trim_end_matches('\n').to_string();
-    let numeric = !lock_pid.is_empty() && lock_pid.bytes().all(|b| b.is_ascii_digit());
-    let stale_reason = if numeric && lock_pid == std::process::id().to_string() {
-        // The loop runs checks in-process, so after a crash the lock can hold
-        // our own PID (PID 1 in the container): it is not a live run.
-        format!("PID {lock_pid} es este mismo proceso")
-    } else if numeric && !pid_alive(&lock_pid) {
-        format!("PID {lock_pid} ya no existe")
+    let pid = format!("{}\n", std::process::id());
+    std::fs::write(dir.join("pid"), pid).is_ok()
+        && std::fs::write(dir.join("owner"), format!("{LOCK_OWNER}\n")).is_ok()
+}
+
+fn read_trimmed(p: &Path) -> String {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .trim_end_matches('\n')
+        .to_string()
+}
+
+fn take_lock_or_exit(log: &Logger, dir: &Path, file: &Path) -> Option<LockGuard> {
+    use std::io::{Seek, Write};
+    let mut f = match flock_file(file) {
+        Ok(f) => f,
+        Err(_) => {
+            let pid = read_trimmed(file);
+            let shown = if pid.is_empty() { "?" } else { &pid };
+            log.warn(&format!(
+                "Otra instancia en ejecucion (PID {shown}). Saliendo."
+            ));
+            return None;
+        }
+    };
+    let _ = f.set_len(0);
+    let _ = f.rewind();
+    let _ = writeln!(f, "{}", std::process::id());
+
+    if take_lock_dir(dir) {
+        return Some(LockGuard {
+            dir: dir.to_path_buf(),
+            _file: f,
+        });
+    }
+    let lock_pid = read_trimmed(&dir.join("pid"));
+    let ours = read_trimmed(&dir.join("owner")) == LOCK_OWNER;
+    let stale_reason = if ours {
+        // Only a laliga-toggle holding the flock could own it, and we do
+        let shown = if lock_pid.is_empty() { "?" } else { &lock_pid };
+        format!("PID {shown} ya no tiene el lock del state")
     } else if lock_older_than(dir, LOCK_STALE_MINUTES * 60) {
         format!("tiene mas de {LOCK_STALE_MINUTES} minutos")
     } else {
@@ -178,12 +231,14 @@ fn take_lock_or_exit(log: &Logger, dir: &Path) -> Option<LockGuard> {
     if std::fs::rename(dir, &stale).is_ok() {
         let _ = std::fs::remove_dir_all(&stale);
     }
-    match take_lock(dir) {
-        Some(g) => Some(g),
-        None => {
-            log.warn("Otra instancia tomo el lock a la vez. Saliendo.");
-            None
-        }
+    if take_lock_dir(dir) {
+        Some(LockGuard {
+            dir: dir.to_path_buf(),
+            _file: f,
+        })
+    } else {
+        log.warn("Otra instancia tomo el lock a la vez. Saliendo.");
+        None
     }
 }
 
@@ -1032,7 +1087,8 @@ impl Run {
             if w_name.is_empty() || self.is_protected_domain(&w_name) {
                 continue;
             }
-            self.log.warn(&format!("  [PARCIAL] {}", sanitize(&w_text, MAX_FIELD * 2)));
+            self.log
+                .warn(&format!("  [PARCIAL] {}", sanitize(&w_text, MAX_FIELD * 2)));
             self.domain_partial.push_str(&format!("  - {w_text}\n"));
         }
         if targets.is_empty() {
@@ -2005,6 +2061,54 @@ fn xargs_trim(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lock_paths(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("toggle-lock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (
+            dir.join("toggle-proxy.lock.d"),
+            dir.join("toggle-proxy.lock"),
+            dir,
+        )
+    }
+
+    #[test]
+    fn flock_excludes_a_second_holder() {
+        let (d, f, root) = lock_paths("two");
+        let log = Logger::new(root.join("log"));
+        let first = take_lock_or_exit(&log, &d, &f).expect("first holder");
+        // A second open file description (another process or container on
+        // the same volume) cannot take it while the first one lives
+        assert!(take_lock_or_exit(&log, &d, &f).is_none());
+        assert!(d.join("pid").exists() && d.join("owner").exists());
+        drop(first);
+        assert!(!d.exists(), "lock.d removed on release");
+        assert!(
+            take_lock_or_exit(&log, &d, &f).is_some(),
+            "free again after release"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lock_dir_left_by_us_is_stale_but_a_bash_one_is_honoured() {
+        let (d, f, root) = lock_paths("dir");
+        let log = Logger::new(root.join("log"));
+        // Left by a crashed laliga-toggle (owner marker): broken at once
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("pid"), "1\n").unwrap();
+        std::fs::write(d.join("owner"), "laliga-toggle\n").unwrap();
+        let g = take_lock_or_exit(&log, &d, &f).expect("our own leftover is stale");
+        drop(g);
+        // A fresh Bash lock (no marker) with a PID that does not exist here:
+        // may be another container, so it is respected
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("pid"), "999999\n").unwrap();
+        assert!(take_lock_or_exit(&log, &d, &f).is_none());
+        assert!(d.join("pid").exists(), "the Bash lock is left alone");
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn xargs_like_trim() {
