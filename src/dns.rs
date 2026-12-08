@@ -348,15 +348,20 @@ pub fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// Query bytes as `dig` 9.18/9.20 sends them by default: RD and AD set,
+/// one EDNS(0) OPT record (UDP payload 1232, version 0, DO=0) carrying the
+/// ECS option first when asked (`+subnet`) and then a COOKIE option with a
+/// fresh 8-byte client cookie. Resolvers answer differently to other shapes:
+/// Quad9 returns another Cloudflare answer set to a query without EDNS.
 pub fn encode_query(
     id: u16,
     name: &str,
     qtype: u16,
     ecs: Option<(Ipv4Addr, u8)>,
 ) -> Option<Vec<u8>> {
-    let mut w = Vec::with_capacity(64);
+    let mut w = Vec::with_capacity(80);
     w.extend_from_slice(&id.to_be_bytes());
-    w.extend_from_slice(&[0x01, 0x00]); // RD
+    w.extend_from_slice(&[0x01, 0x20]); // RD, AD (dig's default flags)
     w.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 1]); // QD=1 AN=0 NS=0 AR=1
     let name = name.trim_end_matches('.');
     if name.is_empty() || name.len() > 253 {
@@ -372,31 +377,52 @@ pub fn encode_query(
     w.push(0);
     w.extend_from_slice(&qtype.to_be_bytes());
     w.extend_from_slice(&[0, 1]); // IN
-                                  // OPT pseudo-record
+    let mut opts: Vec<u8> = Vec::with_capacity(24);
+    if let Some((net, prefix)) = ecs {
+        let nbytes = usize::from(prefix).div_ceil(8).min(4);
+        let mut addr = net.octets();
+        if prefix < 32 {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            addr = (u32::from(net) & mask).to_be_bytes();
+        }
+        opts.extend_from_slice(&8u16.to_be_bytes()); // ECS
+        opts.extend_from_slice(&((4 + nbytes) as u16).to_be_bytes());
+        opts.extend_from_slice(&1u16.to_be_bytes()); // family IPv4
+        opts.push(prefix);
+        opts.push(0); // scope
+        opts.extend_from_slice(&addr[..nbytes]);
+    }
+    opts.extend_from_slice(&10u16.to_be_bytes()); // COOKIE
+    opts.extend_from_slice(&8u16.to_be_bytes());
+    opts.extend_from_slice(&client_cookie());
+    // OPT pseudo-record: root name, type 41, class = UDP payload, TTL 0
+    // (extended RCODE 0, version 0, DO=0)
     w.push(0);
     w.extend_from_slice(&41u16.to_be_bytes());
     w.extend_from_slice(&1232u16.to_be_bytes());
     w.extend_from_slice(&[0, 0, 0, 0]);
-    match ecs {
-        Some((net, prefix)) => {
-            let nbytes = usize::from(prefix).div_ceil(8).min(4);
-            let mut addr = net.octets();
-            if prefix < 32 {
-                let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-                addr = (u32::from(net) & mask).to_be_bytes();
-            }
-            let opt_len = 4 + nbytes;
-            w.extend_from_slice(&((4 + opt_len) as u16).to_be_bytes()); // RDLEN
-            w.extend_from_slice(&8u16.to_be_bytes()); // ECS
-            w.extend_from_slice(&(opt_len as u16).to_be_bytes());
-            w.extend_from_slice(&1u16.to_be_bytes()); // family IPv4
-            w.push(prefix);
-            w.push(0); // scope
-            w.extend_from_slice(&addr[..nbytes]);
-        }
-        None => w.extend_from_slice(&[0, 0]),
-    }
+    w.extend_from_slice(&(opts.len() as u16).to_be_bytes());
+    w.extend_from_slice(&opts);
     Some(w)
+}
+
+/// 8 pseudo-random bytes for the DNS client cookie (not a secret: dig
+/// derives it from a per-process random value too).
+fn client_cookie() -> [u8; 8] {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    // splitmix64
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)).to_be_bytes()
 }
 
 enum Decoded {
@@ -549,23 +575,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn query_wire_with_ecs() {
-        let w = encode_query(
-            0x1234,
-            "Example.test.",
-            TYPE_A,
-            Some(("80.58.0.0".parse().unwrap(), 16)),
-        )
-        .unwrap();
-        // header + "example.test" question + OPT with ECS family 1, /16, 2 address bytes
-        assert_eq!(&w[..4], &[0x12, 0x34, 0x01, 0x00]);
-        // OPT: type 41, UDP 1232, RDLEN 10, ECS code 8 len 6, family 1, /16, scope 0, 80.58
-        let opt = &w[w.len() - 21..];
-        assert_eq!(
-            opt,
-            &[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 10, 0, 8, 0, 6, 0, 1, 16, 0, 80, 58][..]
-        );
+    fn query_wire_rejects_bad_names() {
         assert!(encode_query(1, "a..b", TYPE_A, None).is_none());
+        assert!(encode_query(1, "", TYPE_A, None).is_none());
     }
 
     #[test]
@@ -778,44 +790,39 @@ mod tests {
         assert!(took < Duration::from_millis(1500), "{took:?}");
     }
 
-    /// Bytes `dig +subnet=...` (BIND 9.10.6) put on the wire, captured with a
-    /// UDP listener: `dig @127.0.0.1 -p PORT +tries=1 +time=1
-    /// +subnet=80.58.0.0/16 example.test A` (and 37.29.0.0/16 ... AAAA).
-    /// Only the UDP size differs between dig versions (4096 in 9.10, 1232 in
-    /// 9.18 as in Alpine), so the test compares the OPT RDATA.
+    /// Query bytes captured from `dig` 9.20.31 (same defaults as the 9.18
+    /// of the Alpine image the Bash version ran in) with a UDP listener:
+    /// `dig @127.0.0.1 -p PORT [+subnet=...] radardetrenes.com A|AAAA`.
+    /// Only the ID (2 bytes) and the random client cookie (last 8) differ.
     #[test]
-    fn ecs_option_is_byte_identical_to_dig() {
+    fn query_bytes_match_dig_defaults() {
         fn hex(s: &str) -> Vec<u8> {
             (0..s.len())
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
                 .collect()
         }
-        let cases = [
-            ("80.58.0.0", TYPE_A, "d0e201200001000000000001076578616d706c6504746573740000010001000029100000000000000a0008000600011000503a"),
-            ("37.29.0.0", TYPE_AAAA, "4ee701200001000000000001076578616d706c65047465737400001c0001000029100000000000000a0008000600011000251d"),
+        let cases: [(Option<&str>, u16, &str); 4] = [
+            (None, TYPE_A, "f873012000010000000000010d726164617264657472656e657303636f6d000001000100002904d000000000000c000a00080ac0e6820e87c490"),
+            (None, TYPE_AAAA, "359d012000010000000000010d726164617264657472656e657303636f6d00001c000100002904d000000000000c000a000809fd8d26190d0c80"),
+            (Some("80.58.0.0"), TYPE_A, "b52b012000010000000000010d726164617264657472656e657303636f6d000001000100002904d00000000000160008000600011000503a000a00080df16a7f61e12558"),
+            (Some("37.29.0.0"), TYPE_AAAA, "4cc8012000010000000000010d726164617264657472656e657303636f6d00001c000100002904d00000000000160008000600011000251d000a00089b35eda0ad7ebaa0"),
         ];
         for (net, qtype, dig) in cases {
             let dig = hex(dig);
-            let ours =
-                encode_query(0, "example.test", qtype, Some((net.parse().unwrap(), 16))).unwrap();
-            // Question section identical
-            assert_eq!(&ours[12..ours.len() - 21], &dig[12..dig.len() - 21]);
-            // OPT: same type, flags, RDLEN and RDATA (ECS family 1, /16, scope 0, 2 bytes)
-            let tail = |w: &[u8]| {
-                (
-                    w[w.len() - 21..w.len() - 18].to_vec(),
-                    w[w.len() - 16..].to_vec(),
-                )
-            };
-            assert_eq!(tail(&ours), tail(&dig), "{net}");
+            let ecs = net.map(|n| (n.parse().unwrap(), 16));
+            let ours = encode_query(0, "radardetrenes.com", qtype, ecs).unwrap();
+            assert_eq!(ours.len(), dig.len(), "{net:?} {qtype}");
+            assert_eq!(
+                &ours[2..ours.len() - 8],
+                &dig[2..dig.len() - 8],
+                "{net:?} {qtype}"
+            );
         }
-        // Without +subnet dig sends an empty OPT, and so do we
-        let dig = hex(
-            "93e801200001000000000001076578616d706c65047465737400001c00010000291000000000000000",
-        );
-        let ours = encode_query(0, "example.test", TYPE_AAAA, None).unwrap();
-        assert_eq!(&ours[ours.len() - 6..], &dig[dig.len() - 6..]);
+        // The cookie changes between queries
+        let a = encode_query(0, "radardetrenes.com", TYPE_A, None).unwrap();
+        let b = encode_query(0, "radardetrenes.com", TYPE_A, None).unwrap();
+        assert_ne!(&a[a.len() - 8..], &b[b.len() - 8..]);
     }
 
     /// Server that answers every query from a new source port it records,
@@ -835,7 +842,9 @@ mod tests {
             while !stop.load(Ordering::SeqCst) {
                 if let Ok((n, from)) = u.recv_from(&mut buf) {
                     s2.lock().unwrap().push(from);
-                    let name = buf[12..n].to_vec();
+                    // Key by the question name (ID and cookie change on a resend)
+                    let qend = 12 + buf[12..n].iter().position(|&b| b == 0).unwrap_or(0);
+                    let name = buf[12..qend].to_vec();
                     if drop_first && dropped.insert(name) {
                         continue;
                     }
